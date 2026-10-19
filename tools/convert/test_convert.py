@@ -111,6 +111,7 @@ class ConvertTest(unittest.TestCase):
     # ---------------------------------------------------------------- sections
     def test_sections(self):
         convert.convert(self.args())
+        self.gguf.unlink()   # the output is self-contained and the input mapping is closed
         m = self.model()
         self.assertFalse((self.t / "out.basalt.partial").exists())
         want = {"hc8", "vision/mmproj", "dense", "dense.index", "experts", "experts.layout", "gguf", "meta"}
@@ -274,6 +275,7 @@ class ConvertTest(unittest.TestCase):
         self.assertIn("requires BF16", str(cm.exception))
         self.assertFalse((self.t / "out.basalt").exists())
         self.assertFalse((self.t / "out.basalt.partial").exists())
+        path.unlink()   # exception tracebacks must not leave the source file locked
 
     # Non-standard GGUFs carrying unrecognized metadata namespaces or expert sidecar tensors (e.g. rotated-basis
     # formats like MACaQ) are refused rather than silently converted into a pack that serves wrong results (#333).
