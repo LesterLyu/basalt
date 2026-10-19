@@ -174,6 +174,7 @@ import struct
 import sys
 import tempfile
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -1015,6 +1016,11 @@ def same_tokens(a, b) -> bool:
 
 
 def convert(a) -> None:
+    with ExitStack() as resources:
+        _convert(a, resources)
+
+
+def _convert(a, resources: ExitStack) -> None:
     out = Path(a.out)
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
@@ -1069,6 +1075,7 @@ def convert(a) -> None:
         print("reading the source GGUFs ...", flush=True)
         model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None else frozenset(),
                               size_of=lambda name, t: arch.own_section_bytes(name, t))
+        resources.callback(model.close)
         arch.split_source(model, {k: v for g in model.files for k, v in g.metadata.items()})
         kv, tensors = source_tensors(model, arch.own_sections)
         own = {n: model.where[n][1] for n in arch.own_sections if n in model.where}
