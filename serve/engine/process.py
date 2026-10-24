@@ -1557,6 +1557,10 @@ class ProcessEngine:
     def _generate_batched(self, ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon,
                           pin_session=False):
         keys = self.sampling_keys(sampling or {})
+        if session is None:
+            cache_key = (sampling or {}).get("prompt_cache_key")
+            if isinstance(cache_key, str) and cache_key:
+                session = cache_key
         out: list[int] = []
         pending: list[int] = []
         left = int(max_new)
@@ -1698,7 +1702,7 @@ class ProcessEngine:
                 try:
                     while True:
                         if slot is None:
-                            # prefer the slot holding this prompt's start, else the longest unused
+                            # prefer the conversation's slot or its cached prefix, then the longest unused
                             refresh = False
                             with self.slot_cv:
                                 while True:
