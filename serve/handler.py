@@ -163,12 +163,13 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 v = (self.headers.get(h) or "").strip()
                 if v:
                     return v
-            v = req.get("session_id") if isinstance(req, dict) else None
+            v = (req.get("session_id") or req.get("prompt_cache_key")) if isinstance(req, dict) else None
             return v if isinstance(v, str) and v else None
 
-        def _pin_session(self) -> bool:
+        def _pin_session(self, req) -> bool:
             """Per-request opt-in (`x-session-conversations: 1`): keep this session pinned to a single slot."""
-            return (self.headers.get("x-session-conversations") or "").strip() == "1"
+            return ((self.headers.get("x-session-conversations") or "").strip() == "1"
+                    or (isinstance(req.get("prompt_cache_key"), str) and bool(req["prompt_cache_key"])))
 
         def log_message(self, fmt, *args):
             pass

@@ -58,7 +58,7 @@ class ChatRoutes:
         chunks = primed(self.svc.monitor.capture(
             openai_chunks(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
                           session=self._session_id(req), live=self.live, include_usage=include_usage,
-                          pin_session=self._pin_session()), "openai"), ids)
+                          pin_session=self._pin_session(req)), "openai"), ids)
         if not req.get("stream"):
             return self._json(200, openai_collect(chunks))
         self._sse()
@@ -97,7 +97,7 @@ class ChatRoutes:
             done = None
             with closing(self.svc.run(ids, thinking, tools, max_new, req, cancel, force=force,
                                       session=self._session_id(req), live=self.live,
-                                      pin_session=self._pin_session())) as inference:
+                                      pin_session=self._pin_session(req))) as inference:
                 for kind, x in inference:
                     if kind == "ping":
                         yield None
@@ -292,7 +292,7 @@ class ChatRoutes:
         events = primed(self.svc.monitor.capture(
             anthropic_events(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
                               session=self._session_id(req), live=self.live,
-                              pin_session=self._pin_session()), "anthropic"), ids)
+                              pin_session=self._pin_session(req)), "anthropic"), ids)
         if not req.get("stream"):
             return self._json(200, anthropic_collect(events))
         self._sse()

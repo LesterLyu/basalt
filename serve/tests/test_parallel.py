@@ -182,11 +182,12 @@ while True:
         pairs = " ".join(f"{match(b, pids)}:{len(held_slot.get(b, []))}" for b in range(fit))
         print(f"PMATCH {line.split()[1]} {pairs}".rstrip(), flush=True)
         continue
-    if line.startswith(("GEN ", "BGEN ", "SGEN ")):
+    if line.startswith(("GEN ", "BGEN ", "SGEN ", "GENI ", "BGENI ", "SGENI ")):
         f = line.split()
-        slot = int(f[1]) if f[0] in ("BGEN", "SGEN") else None
+        op = f[0].removesuffix("I")
+        slot = int(f[1]) if op in ("BGEN", "SGEN") else None
         max_new = int(f[2] if slot is not None else f[1])
-        bslot = slot if f[0] == "BGEN" else None      # SGEN: a solo run on that slot's own state
+        bslot = slot if op == "BGEN" else None      # SGEN: a solo run on that slot's own state
         ids = f[-1].split(",")
         if f[-1].startswith("#"):                 # a held prompt, then the ids this run adds after it
             hh, _, more = f[-1][1:].partition("+")
@@ -372,6 +373,25 @@ class PickSlot(unittest.TestCase):
         e.slot_cancelled = [False, False, False]
         e._hold(0, 400, cancelled=False)
         self.assertFalse(e.slot_cancelled[0])
+
+    def test_a_cache_key_stays_in_its_slot_after_its_prefix_changes(self):
+        e = self.engine(2)
+        self.hold(e, [[1, 2, 3], [4, 5, 6]])
+        e.claim_slot(0, "main")
+        e.claim_slot(1, "review")
+        e.slot_used = [1.0, 2.0]
+        self.assertEqual(self.pick(e, [7, 8, 9], "review"), 1)
+        self.assertEqual(self.pick(e, [4, 5, 6, 7], "main"), 0)
+        e.slot_busy[1] = True
+        self.assertEqual(self.pick(e, [7, 8, 9], "review"), 0)   # an active owner does not block another free slot
+
+    def test_a_new_cache_key_uses_an_empty_slot_before_another_conversation(self):
+        e = self.engine(2)
+        self.hold(e, [[1, 2, 3], []])
+        e.claim_slot(0, "main")
+        self.assertEqual(self.pick(e, [1, 2, 3, 4], "review"), 1)
+        e.claim_slot(0, None)
+        self.assertEqual(self.pick(e, [1, 2, 3, 4]), 0)        # an unowned prefix remains reusable
 
 
 class ParallelCase(unittest.TestCase):

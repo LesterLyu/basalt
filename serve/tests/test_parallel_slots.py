@@ -288,10 +288,12 @@ class ParallelSlots(test_parallel.ParallelCase):
         u = got[0]
         self.assertLessEqual(u["prompt_tokens_details"]["cached_tokens"], u["prompt_tokens"], u)
 
-    def convo(self, msgs, text, headers=None):
+    def convo(self, msgs, text, headers=None, *, cache_key=None):
         """One more turn of the conversation `msgs`: its usage; the reply is added to `msgs`."""
         msgs.append({"role": "user", "content": text})
         body = {"model": "basalt", "messages": msgs, "max_tokens": 16, "reasoning_effort": "none"}
+        if cache_key is not None:
+            body["prompt_cache_key"] = cache_key
         req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json", **(headers or {})})
         with urllib.request.urlopen(req, timeout=120) as r:
@@ -302,6 +304,62 @@ class ParallelSlots(test_parallel.ParallelCase):
     def kept(self, u, before):
         """Whether a turn reused the previous turn's whole prompt, but for a short tail."""
         return u["prompt_tokens_details"]["cached_tokens"] >= before - 40
+
+    def test_review_compaction_keeps_the_other_conversations_prefix(self):
+        self.start(2, reuse=True, slot_cache=True, slot0_solo=True, solo_any=True, ready=200000)
+        main = [{"role": "user", "content": "main conversation " + "a" * 2000}]
+        review = [{"role": "user", "content": "review conversation " + "b" * 1000}]
+        before = self.convo(main, "first", cache_key="main")["prompt_tokens"]
+        self.convo(review, "before compaction", cache_key="review")
+        self.convo([{"role": "user", "content": "summarize the review " + "c" * 1000}],
+                   "make a summary", cache_key="review")
+        self.convo([{"role": "user", "content": "compacted review " + "d" * 100}],
+                   "continue", cache_key="review")
+        usage = self.convo(main, "after review compaction", cache_key="main")
+        self.assertTrue(self.kept(usage, before), (usage, before))
+        requests = [line.split() for line in self.log.read_text().splitlines()]
+        self.assertEqual([r[0] for r in requests], ["SGEN"] * 5)
+        self.assertEqual([r[1] for r in requests], ["0", "1", "1", "1", "0"])
+        self.assertEqual(self.engine.slot_owner, {0: "main", 1: "review"})
+
+    def test_image_requests_keep_their_slot_across_review_compaction(self):
+        self.start(2, reuse=True, slot_cache=True, slot0_solo=True, solo_any=True)
+
+        def generate(ids, key, image=False):
+            return [t for t in self.engine.generate(ids, 16, {"prompt_cache_key": key}, threading.Event(),
+                                                   embeddings="mock.sve" if image else None) if t is not None]
+
+        prompt = list(b"main image conversation " * 20)
+        reply = generate(prompt, "main", image=True)
+        generate(list(b"review before compaction"), "review")
+        generate(list(b"make a summary"), "review")
+        generate(list(b"compacted review"), "review")
+        generate(prompt + reply[:-1] + list(b" next turn"), "main", image=True)
+        self.assertGreaterEqual(self.engine.last["reused"], len(prompt))
+        requests = [line.split() for line in self.log.read_text().splitlines()]
+        self.assertEqual([r[0] for r in requests], ["SGENI", "SGEN", "SGEN", "SGEN", "SGENI"])
+        self.assertEqual([r[1] for r in requests], ["0", "1", "1", "1", "0"])
+
+    def test_responses_cache_key_keeps_review_requests_in_their_slot(self):
+        self.start(2, reuse=True, slot_cache=True, slot0_solo=True, solo_any=True)
+
+        def response(text, key):
+            body = {"model": "basalt", "input": text, "max_output_tokens": 16,
+                    "reasoning": {"effort": "none"}, "prompt_cache_key": key}
+            req = urllib.request.Request(self.base + "/v1/responses", data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.load(r)
+
+        prompt = "main conversation " + "a" * 1000
+        response(prompt, "main")
+        response("review before compaction", "review")
+        response("summarize the review", "review")
+        response("compacted review", "review")
+        usage = response(prompt + " next turn", "main")["usage"]
+        self.assertGreater(usage["input_tokens_details"]["cached_tokens"], 1000)
+        requests = [line.split() for line in self.log.read_text().splitlines()]
+        self.assertEqual([r[1] for r in requests], ["0", "1", "1", "1", "0"])
 
     def test_alternating_conversations_each_keep_their_slot_when_slot_0_is_the_solo_session(self):
         self.start(2, reuse=True, slot_cache=True, slot0_solo=True, ready=200000)

@@ -43,6 +43,10 @@ class EngineBatch:
 
     def _generate_batched(self, ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon,
                           pin_session=False):
+        if session is None:
+            cache_key = (sampling or {}).get("prompt_cache_key")
+            if isinstance(cache_key, str) and cache_key:
+                session, pin_session = cache_key, True
         keys = self.sampling_keys(sampling or {})
         out: list[int] = []
         pending: list[int] = []
