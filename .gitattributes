@@ -5,3 +5,5 @@ docs/community/preset.json text eol=lf
 docs/community/runs/**/*.json text eol=lf
 # the engine build compares the table with the rows written from it by SHA-256 (cmake/flag_table.cmake)
 data/flags.toml text eol=lf
+# Shell checks read this allowlist as line-delimited paths.
+tools/stderr_logging.allow text eol=lf
