@@ -1,6 +1,13 @@
 # cmake/tests_host.cmake - tests (BUILD_TESTING): the platform, core and program checks.
 # Included from the top-level CMakeLists.txt at its place in the order.
 
+add_executable(pool_placement_test tests/platform/pool_placement_test.cpp)
+target_include_directories(pool_placement_test PRIVATE src/platform)
+target_link_libraries(pool_placement_test PRIVATE kernels_cpu platform)
+basalt_embed_manifest(pool_placement_test)
+basalt_cpu_test(NAME pool_placement_test COMMAND pool_placement_test)
+set_tests_properties(pool_placement_test PROPERTIES TIMEOUT 30)
+
 # working-set lock of a host region (CPU only).
 add_executable(platform_memory_test
   tests/platform/memory_test.cpp

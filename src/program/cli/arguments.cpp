@@ -102,6 +102,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
         break;
     }
     case Flag::pool_workers: o.pool_workers = (int) v.number; o.pool_workers_given = true; break;
+    case Flag::pool_cpus: o.pool_cpus_text = text; break;
     case Flag::pool_affinity:
         o.pool_affinity_given = true;
         o.pool_affinity = text == "auto" ? basalt::kernels::cpu::PoolAffinity::Auto
