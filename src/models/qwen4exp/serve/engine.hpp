@@ -513,7 +513,7 @@ private:
     int64_t ba_m_l{};
     int64_t ba_noplace{};   // the batch rounds' swaps deferred for want of a free RAM place
     double ba_ms{};
-    JobRunner ba_thr{};   // queues the adaptive copies beside the windows
+    JobRunner ba_thr{Context::helper_placement};   // queues the adaptive copies beside the windows
     bool ba_job{};
     bool round_ran_{};   ///< the session hook ran a round since the last solo window: a window without slots runs no other
     /// waits for the adaptive copies the worker is queuing: they read the round (xq) and write its results (xq_copy_ok)

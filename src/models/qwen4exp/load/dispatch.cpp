@@ -147,6 +147,7 @@ int dispatch(Context& context) {
         if (!line.empty()) basalt::log::info("basalt", "%s", line.c_str());
     }
     if (!o.serve && !g.dense()) report_expert_tiers();
+    const auto helper_placement = context.helper_placement;
     if (o.serve) {
         // read before the declaration below: inside its initializer `context` names the serve context itself
         const uint64_t window_arena_planned = context.window_arena_planned;
@@ -225,6 +226,7 @@ int dispatch(Context& context) {
             .split_stages = split_stages,
             .tier_spill = tier_spill,
             .report_expert_tiers = report_expert_tiers,
+            .helper_placement = helper_placement,
         };
         return basalt::models::qwen4exp::serve::run(context);
     }

@@ -199,7 +199,8 @@ inline void iq1s_row_dot(const uint8_t* row, int nb, const block_q8_K* const* y,
         const __m256i lss = _mm256_cvtepi16_epi32(_mm_sub_epi16(_mm_xor_si128(ls, sg), sg));
         __m512i acc[NT];
         for (int t = 0; t < NT; ++t) acc[t] = zero;
-        for (int j = 0; j < 4; ++j) {
+        const auto part = [&]<int group>(int runtime = 0) {
+            const int j = group >= 0 ? group : runtime;
             const uint8_t* qs = blk + 2 + 8 * j;
             const uint16_t qh0 = u16(blk + 34 + 4 * j);
             const uint16_t qh1 = u16(blk + 34 + 4 * j + 2);
@@ -232,6 +233,14 @@ inline void iq1s_row_dot(const uint8_t* row, int nb, const block_q8_K* const* y,
                     acc[t] = _mm512_dpbusd_epi32(acc[t], ga_ls, ys);
                 }
             }
+        };
+        if constexpr (platform::kUnrollIq1sGroups) {
+            part.template operator()<0>();
+            part.template operator()<1>();
+            part.template operator()<2>();
+            part.template operator()<3>();
+        } else {
+            for (int j = 0; j < 4; ++j) part.template operator()<-1>(j);
         }
         const float dw = h2f(u16(blk));
         for (int t = 0; t < NT; ++t) {
