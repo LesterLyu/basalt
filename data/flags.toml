@@ -468,6 +468,10 @@ vision.doc = {type = "`off`, `dynamic`, `cpu`, GPU number", default = "`off`", t
 vision-exe.flag = {value = "PATH", scope = "entry"}
 vision-exe.help = "custom path to the basalt-vision executable for a sidecar --vision (cpu or a GPU number); default: basalt-vision beside the engine binary"
 vision-exe.doc = {type = "path", default = "none", text = "The sidecar encoder executable of a GPU-number or `cpu` `vision`. Default: `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary."}
+
+vision-max-tokens.flag = {value = "N", type = "int", scope = "entry"}
+vision-max-tokens.help = "maximum visual tokens per image with GPU-numbered or cpu vision (at least 8; default 4096)"
+vision-max-tokens.doc = {type = "integer", default = "4096", text = "Maximum visual tokens per image for GPU-number or CPU sidecar vision."}
 media-cache.flag = {action = "switch", scope = "entry"}
 media-cache.help = "reuse in-memory image embeddings with --vision dynamic when the engine supports it"
 media-cache.doc = {type = "switch", default = "off", text = "With `vision` `dynamic`: an image seen before is sent to the engine as the embeddings it still holds, not encoded again, when the engine supports it."}

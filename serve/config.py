@@ -358,6 +358,11 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
             a.pricing_cli.add(attr)
     if a.vision == "":                                     # a bare --vision
         ap.error(VISION_USAGE)
+    if a.vision_max_tokens is not None:
+        if a.vision_max_tokens < 8:
+            raise ValueError("vision-max-tokens must be at least 8")
+        if a.vision == "dynamic":
+            raise ValueError("vision-max-tokens needs a GPU number or cpu; dynamic uses the engine's limit")
     for act in ap._actions:                                # a repeatable command-line option replaces the file's
         if isinstance(act, argparse._AppendAction) and getattr(a_cli, act.dest) != act.default:
             setattr(a, act.dest, getattr(a_cli, act.dest))
