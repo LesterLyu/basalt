@@ -147,6 +147,9 @@ namespace, supply its `namespace` alongside its `name`. The server offers only t
 
 ## Expert cache and memory
 
+When every expert has a RAM or GPU copy, serving releases its expert file view after loading. PLE can keep reading
+its embedded table directly; copy fallbacks use a bounded direct-read buffer, and pointer fallbacks restore the view.
+
 <!-- flag rows: server engine -->
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |

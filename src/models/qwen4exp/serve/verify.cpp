@@ -277,6 +277,8 @@ int Engine::capture_windows() {
         }
     }
     ple_table.rearm_keepalive();   // a long load must not lapse the SSD keep-alive window before the first request
+    if (srcp == &src && src.complement_ready() && tier_spill.bytes == 0 && src.detach_file_mapping())
+        basalt::log::info("basalt generate", "expert file view closed; all live experts have RAM or GPU copies");
     std::printf("INFO %s\n", basalt::program::spill_words(tier_spill).c_str());   // experts only the file holds
     basalt::core::LoadProgress::complete();   // the weights bar ends before the engine says ready
 
