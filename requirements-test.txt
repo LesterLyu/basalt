@@ -1,3 +1,4 @@
-# What the serve tests need beyond the server.
+# What the serve tests need beyond the server: jsonschema backs the json_schema response format (optional at runtime).
 -r requirements.txt
 safetensors==0.8.0   # tools/quality_suite tests
+jsonschema==4.25.1

@@ -1684,13 +1684,13 @@ class OutputParser(CodeTracker):
                             self._param_wait_tags = True
                             self._param_tail = rest[-(len(PARAM_END) - 1):]
                     return out
-                value = rest[:end]
+                value = self.buf[self.sp:end]
                 if value.startswith("\n"):
                     value = value[1:]
                 if value.endswith("\n"):
                     value = value[:-1]
                 args(json.dumps(_decode_param(value, self.sdeclared.get(self.spname)), ensure_ascii=False))
-                self.sp += end + len(PARAM_END)
+                self.sp = end + len(PARAM_END)
                 self.ss = "between"
                 self._param_has_end = False
                 self._param_wait_tags = False

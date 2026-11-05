@@ -39,9 +39,10 @@ from serve.monitor import clear as clear_monitor, gather
 from serve.router import POOL_PREFIX_CHARS, Router
 from serve.startup import RETRY_AFTER_S
 from serve.service import LOG_FIRST_LINES, LOG_MAX_LINES, QUEUE_BEAT_S, Service, _debug_req
-from serve.api.structured import anthropic_format, check_format
+from serve.api.structured import StructuredOutputError, anthropic_format, check_format, prepare_tool_format
 from serve.util.text import stop_strings
 from serve.util.ui_state import UIState, stream_state
+from serve.tool_output import ToolOutputError
 
 
 CONTROL_BODY_MAX = 64 << 10                 # the body limit for control routes (/load, /unload, /api/pricing, ...)
@@ -893,6 +894,13 @@ def make_handler(target: Service | Router):
                     self._json(e.status, responses_error_body(str(e)))
                 else:
                     self._json(e.status, {"error": {"type": "invalid_request_error", "message": str(e)}})
+            except ToolOutputError as e:
+                if path == "/v1/responses":
+                    self._json(502, responses_error_body(str(e), "server_error", code="tool_output_invalid"))
+                elif path == "/v1/messages":
+                    self._json(502, {"type": "error", "error": {"type": "api_error", "message": str(e)}})
+                else:
+                    self._json(502, {"error": {"type": "server_error", "message": str(e)}})
             except ValueError as e:
                 if path == "/v1/responses":
                     self._json(400, responses_error_body(str(e)))
@@ -1111,6 +1119,9 @@ def make_handler(target: Service | Router):
             except EngineDied as e:                          # mid-stream
                 err = {"error": {"type": "server_error", "message": self._died(e)}}
                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+            except ToolOutputError as e:
+                err = {"error": {"type": "server_error", "code": "tool_output_invalid", "message": str(e)}}
+                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
             except ValueError as e:                          # engine ERR after the stream started: no 400 now
                 err = {"error": {"type": "server_error", "message": str(e)}}
                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
@@ -1156,6 +1167,11 @@ def make_handler(target: Service | Router):
             if not req.get("stream"):
                 try:
                     result = responses_api.collect(items)
+                except ToolOutputError as e:
+                    return self._json(502, responses_error_body(str(e), "server_error", code="tool_output_invalid"))
+                except StructuredOutputError as e:
+                    return self._json(502, responses_error_body(str(e), "server_error",
+                                                                code="structured_output_failed"))
                 except EngineDied as e:
                     return self._json(503, responses_error_body(self._died(e), "server_error",
                                                                 code="server_error"))
@@ -1201,6 +1217,10 @@ def make_handler(target: Service | Router):
                 cancel.set()                                 # client left: stop the engine
             except EngineDied as e:                          # mid-stream: response.failed
                 self._responses_failed(asm, self._died(e), "server_error", send)
+            except StructuredOutputError as e:
+                self._responses_failed(asm, str(e), "structured_output_failed", send)
+            except ToolOutputError as e:
+                self._responses_failed(asm, str(e), "tool_output_invalid", send)
             except ValueError as e:                          # engine ERR after the stream started
                 self._responses_failed(asm, str(e), "server_error", send)
             finally:
@@ -1232,8 +1252,13 @@ def make_handler(target: Service | Router):
             except ValueError as e:
                 raise ResponsesError(str(e), "tool_choice") from None
             kw = responses_api.template_kwargs(req)
+            validator = None
             try:
-                check_format(responses_api.text_format(req))
+                fmt = responses_api.text_format(req)
+                structured = check_format(fmt)
+                self.svc.require_grammar(fmt)
+                if structured and tools:
+                    messages, validator = prepare_tool_format(fmt, messages)
             except ValueError as e:
                 raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
             try:
@@ -1286,7 +1311,7 @@ def make_handler(target: Service | Router):
             _debug_req("responses", req, messages, tools, max_new, thinking, len(ids))
             include = req.get("include") if isinstance(req.get("include"), list) else []
             asm = responses_api.Assembler(req, self.svc.model, len(ids), names,
-                                          "reasoning.encrypted_content" in include, rid=self.live.id)
+                                          "reasoning.encrypted_content" in include, validator, rid=self.live.id)
             return ids, thinking, tools, max_new, asm, req, force
 
         def _request_grammar(self, req) -> dict | None:
@@ -1615,6 +1640,9 @@ def make_handler(target: Service | Router):
                 events.close()
             except EngineDied as e:                          # mid-stream: an Anthropic error event
                 err = {"type": "error", "error": {"type": "api_error", "message": self._died(e)}}
+                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+            except ToolOutputError as e:
+                err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
             except ValueError as e:                          # engine ERR after the stream started
                 err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
