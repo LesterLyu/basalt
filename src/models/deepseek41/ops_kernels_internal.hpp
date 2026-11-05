@@ -106,6 +106,7 @@ inline IndexMode index_mode(int il) { return il == 20 ? IndexMode::Level1 : il >
 // the shared expert's graphs. Windows run one at a time, each to its end, so one set serves every session; it is sized
 // for a batch window of DsModel::batch_rows() rows.
 struct CardScratch {
+    uint64_t device_bytes = 0;
     int dev = 0;
     std::vector<void*> dev_allocs, host_allocs;
     void *xq = nullptr, *xq2 = nullptr, *cws = nullptr;
@@ -136,6 +137,7 @@ struct CardScratch {
         if (cudaMalloc(&v, bytes) != cudaSuccess) return false;
         cudaMemset(v, 0, bytes);
         dev_allocs.push_back(v);
+        device_bytes += bytes;
         *p = v;
         return true;
     }
@@ -209,6 +211,13 @@ public:
 
     void trim_positions() override { trim_to(m_.keep_positions(backed_positions_, card_)); }
     void trim_to(int64_t keep) override;
+    void memory_usage(core::MemoryUsage& usage) const override {
+        usage.device(dev_, "kv_state", kv_backing());
+        usage.device(dev_, "scratch", allocated_bytes_);
+        if (sc_ && usage.claim(sc_.get())) usage.device(dev_, "scratch", sc_->device_bytes);
+        if (batch_) batch_->memory_usage(usage);
+        if (tier_) tier_->memory_usage(usage);
+    }
     uint64_t kv_backing() const override;
     bool stage_positions(int64_t pos0, int T, void* stream);
     bool attention(int il, int64_t pos, int32_t token, const float* x, float* out, void* stream,
@@ -317,6 +326,7 @@ private:
     const Geometry& g_;
     std::unique_ptr<AttnBatch> batch_;
     std::vector<void*> allocs_;
+    uint64_t allocated_bytes_ = 0;
     std::vector<uint8_t*> ring_, comp_kv_, comp_ik_;
     std::vector<core::PooledKv> pk_;   // [layer] a kv-source layer's comp_kv_ and comp_ik_, counted in rows
     core::PooledKv fixed_;             // the conversation's rings, compressor state and positions (and the session's add_fixed)

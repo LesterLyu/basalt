@@ -1,6 +1,7 @@
 """What the service reports: rates, slots, /metrics, the Prometheus snapshot and /v1/status."""
 from __future__ import annotations
 
+import os
 import time
 
 from serve.engine.console import engine_facts, hardware_view
@@ -10,6 +11,18 @@ from serve.service_core import (BEST_MAX_READ_TOK_S, BEST_MIN_OUT, BEST_MIN_READ
 
 class ServiceStatus:
     """Service's reports: token rates, the slot table, metrics, the best requests and the status body."""
+
+    def _ram_pids(self):
+        pids = {"server": os.getpid()}
+        for role, owner in (("engine", self.engine), ("vision", self.vision)):
+            proc = getattr(owner, "proc", None)
+            if proc is not None and proc.poll() is None:
+                pids[role] = proc.pid
+        return pids
+
+    def _gpu_owner_pids(self):
+        return {proc.pid for owner in (self.engine, self.vision)
+                if (proc := getattr(owner, "proc", None)) is not None and proc.poll() is None}
 
     def telemetry_extra(self) -> dict:
         """This model's speeds, for the hardware sampler behind GET /metrics."""
@@ -178,6 +191,8 @@ class ServiceStatus:
                 s = {**s, **dict(list(self.live_reqs.values())[-1][0])}
             # parallel: generating while any slot decodes, though the newest request may still wait or read
             decoding = any(st.get("first_token") is not None for st, _ in self.live_reqs.values())
+            running = [st for st, _ in self.live_reqs.values()] or [s]
+            phases = list(dict.fromkeys(st["phase"] for st in running if st.get("busy") and st.get("phase")))
         busy = bool(s.get("busy"))
         if self.loading:
             state = "loading"
@@ -197,6 +212,7 @@ class ServiceStatus:
                 "elapsed_s": round(time.time() - s["started"], 1) if busy and s.get("started") else None,
                 "tok_s": round(self._tok_s(), 1) if state == "generating" else None,
                 "phase": s.get("phase") if busy else None,
+                "phases": phases,
                 "prefill_tok_s_mean": getattr(self.engine, "prefill_tok_s_mean", None) if busy else None}
 
     def metrics(self, include_slots: bool = False) -> dict:
@@ -215,12 +231,51 @@ class ServiceStatus:
         info = dict(getattr(self.engine, "info", {}) or {})
         experts_total = info.get("spill_total")          # every routed (layer, expert) pair, on the SSD or not
         spill = spill_of(info)
-        cards, l3 = engine_facts(info)
+        console_cards, l3 = engine_facts(info)
         # a start under way reads 0; the last READY's context stands in until the new one arrives
         engine = {"model": self.model, "max_context": self.engine.max_context or getattr(self.engine, "known_ctx", 0), **info,
                   "spill": spill, "expert_total": experts_total if isinstance(experts_total, int) else None}
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else \
             {"now": {"gpus": []}, "history": {}, "static": {"gpus": []}}
+        engine_vram = getattr(self.engine, "vram_usage", None)
+        indices = getattr(self, "engine_gpu_indices", None) or getattr(self, "gpu_indices", [0])
+        track_engine = callable(engine_vram) and self.loaded() and engine.get("memory", 1) == 1
+        engine_cards = ({indices[i]: parts for i, parts in engine_vram().items() if 0 <= i < len(indices)}
+                        if track_engine else {})
+        cards = {i: dict(parts) for i, parts in engine_cards.items()}
+        vision_vram = getattr(self.vision, "vram_usage", None)
+        vision_card, vision_changed = None, 0
+        if callable(vision_vram) and (usage := vision_vram()) is not None:
+            vision_card, count, vision_changed = usage
+            cards.setdefault(vision_card, {})["vision"] = count
+        engine_ram = getattr(self.engine, "ram_usage", None)
+        ram_parts = engine_ram() if callable(engine_ram) and self.loaded() else {}
+        hardware = {**hardware_view(tel["now"], tel["static"], info, console_cards, l3), "ram_breakdown": {
+            "engine_allocations": ram_parts, "processes": tel.get("ram_processes", {})}}
+        if cards or track_engine or tel.get("gpu_other_apps"):
+            gpus = []
+            for g in hardware["gpus"]:
+                index = g["index"]
+                pending = track_engine and index in indices and index not in engine_cards
+                other = tel.get("gpu_other_apps", {}).get(index)
+                parts = cards.get(index, {} if pending or other is not None else None)
+                if parts is not None:
+                    used = g.get("mem_used")
+                    reserved = g.get("mem_reserved")
+                    if reserved is not None:
+                        parts = {**parts, "system_reserved": reserved}
+                    tracked = sum(parts.values())
+                    fresh = index != vision_card or tel.get("gpu_sample_started", 0) >= vision_changed
+                    remaining = used - tracked if fresh and not pending and used is not None and used >= tracked else None
+                    if remaining is not None and other is not None:
+                        parts["other_apps"] = min(remaining, other)
+                        remaining -= parts["other_apps"]
+                    breakdown = {"components": parts, "unattributed": remaining}
+                    if pending:
+                        breakdown["pending_engine"] = True
+                    g = {**g, "vram_breakdown": breakdown}
+                gpus.append(g)
+            hardware = {**hardware, "gpus": gpus}
         with self.status_lock:
             self._drop_stale_best()
             best = {k: dict(v) for k, v in self.best.items()}
@@ -230,7 +285,7 @@ class ServiceStatus:
                 "experts_map": console.expert_map() if console is not None else None,
                 "gaps": console.gaps() if console is not None else None,
                 "totals": totals, "conversation": dict(getattr(self.engine, "conversation", None) or {}),
-                "hardware": hardware_view(tel["now"], tel["static"], info, cards, l3), "hardware_static": tel["static"],
+                "hardware": hardware, "hardware_static": tel["static"],
                 "history": tel["history"]}
 
     def prom_snapshot(self) -> dict:

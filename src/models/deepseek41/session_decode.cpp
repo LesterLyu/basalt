@@ -231,6 +231,7 @@ bool Session::prepare_draw(const model::DecodeRequest& r, std::string& err) {
                 return false;
             }
             allocs_.push_back(v);
+            allocated_bytes_[(size_t) card_] += sizeof(DrawnPack);
             d_drawn_ = static_cast<DrawnPack*>(v);
         }
         for (int i = 0; i < drawn_n; ++i) {
@@ -260,6 +261,7 @@ bool Session::prepare_draw(const model::DecodeRequest& r, std::string& err) {
                 return false;
             }
             allocs_.push_back(v);
+            allocated_bytes_[(size_t) card_] += (size_t) kHistoryCap * kMaxWindow * sizeof(int32_t);
             d_hist_ = (int32_t*) v;
         }
         const int32_t* src = r.history + (size_t) first_row * (size_t) src_len + (size_t) (src_len - history_len_);

@@ -616,6 +616,7 @@ bool KernelOps::alloc(void** p, size_t bytes) {
     if (cudaMalloc(&v, bytes) != cudaSuccess) return false;
     cudaMemset(v, 0, bytes);
     allocs_.push_back(v);
+    allocated_bytes_ += bytes;
     *p = v;
     return true;
 }

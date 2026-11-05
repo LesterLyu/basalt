@@ -69,6 +69,7 @@ constexpr int kMaxWindow = kMaxT;   // rows one session's decode window verifies
 // keeps only what lives with its conversation (its logits and drafter rows: fixed regions of the pool).
 struct WindowRows {
     int dev = 0;
+    uint64_t device_bytes = 0, host_bytes = 0;
     std::vector<void*> dev_allocs, host_allocs;
     float *x = nullptr, *x2 = nullptr, *cur = nullptr, *normed = nullptr, *attn_out = nullptr, *moe_out = nullptr,
           *sh_out = nullptr, *ffn_sum = nullptr, *coef_a = nullptr, *coef_f[2] = {nullptr, nullptr}, *hc_ws = nullptr,
@@ -89,6 +90,7 @@ struct WindowRows {
         void* v = nullptr;
         if (cudaMalloc(&v, count * sizeof(*p)) != cudaSuccess) return false;
         dev_allocs.push_back(v);
+        device_bytes += count * sizeof(*p);
         p = (P*) v;
         return true;
     }
@@ -97,6 +99,7 @@ struct WindowRows {
         void* v = nullptr;
         if (cudaMallocHost(&v, count * sizeof(*p)) != cudaSuccess) return false;
         host_allocs.push_back(v);
+        host_bytes += count * sizeof(*p);
         p = (P*) v;
         return true;
     }
@@ -121,8 +124,23 @@ public:
         void* v = nullptr;
         if (cudaMalloc(&v, count * sizeof(*p)) != cudaSuccess) return false;
         allocs_.push_back(v);
+        allocated_bytes_[(size_t) card_] += count * sizeof(*p);
         p = (P*) v;
         return true;
+    }
+
+    void memory_usage(core::MemoryUsage& usage) const override {
+        for (int c = 0; c < nc_; ++c) {
+            usage.device(cs_[(size_t) c].dev, "scratch", allocated_bytes_[(size_t) c]);
+            if (op_[(size_t) c]) op_[(size_t) c]->memory_usage(usage);
+            const auto& rows = rows_[(size_t) c];
+            if (rows && usage.claim(rows.get())) {
+                usage.device(rows->dev, "scratch", rows->device_bytes);
+                usage.host["decode_workspace"] += rows->host_bytes;
+            }
+        }
+        if (prefill_) prefill_->memory_usage(usage);
+        if (drafter_ && usage.claim(drafter_.get())) usage.device(drafter_->device(), "dspark", drafter_->device_bytes());
     }
 
     int max_window() const override { return std::clamp(m_.tiers().spec, 1, kMaxWindow); }
@@ -420,6 +438,7 @@ private:
     int vis_merge_ = 3, vis_min_pixels_ = 0;
     bool vis_borrowed_ = false;
     std::vector<void*> allocs_;
+    uint64_t allocated_bytes_[2] = {};
     std::vector<int32_t> hist_;
     std::string dump_dir_, err_;
     int64_t whole_from_ = 0;   ///< the first position to save at or go back to, after a read that left rows short (prefillp::whole_from)

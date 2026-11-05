@@ -65,6 +65,10 @@ public:
     std::string identity_words() const;
     int init_after_input() override;
     void print_info() override;
+    void memory_usage(basalt::core::MemoryUsage& usage) const override {
+        model_.memory_usage(usage);
+        for (const auto& s : sessions_) s->memory_usage(usage);
+    }
     bool prompt_window_ready();
     bool read_window_ready();
     bool next_batch_window() override;

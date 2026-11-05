@@ -94,6 +94,10 @@ class PrefillFfnImpl final : public PrefillFfn {
 public:
     PrefillFfnImpl(const DsModel& m, LayerOps& ops, int cap, int card)
         : m_(m), g_(m.geo()), ops_(ops), cap_(cap), device_(m.card_device(card)), tier_lo_(m.tier_lo(card)) {}
+    void memory_usage(core::MemoryUsage& usage) const override {
+        usage.device(device_, "long_prefill", allocated_bytes_);
+        usage.device(device_, "mmq_buffers", ctx_.allocated_bytes());
+    }
     // prefill_ffn.cpp
     ~PrefillFfnImpl() override;
     bool init(std::string& err);
@@ -179,6 +183,7 @@ private:
         void* v = nullptr;
         if (cudaMalloc(&v, bytes) != cudaSuccess) return false;
         dev_.push_back(v);
+        allocated_bytes_ += bytes;
         p = (P*) v;
         return true;
     }
@@ -232,6 +237,7 @@ private:
     std::vector<std::vector<int>> pf_list_;
     std::vector<int64_t> pf_base_;             // [layer] the ring order's first piece of the layer
     int cap_;
+    uint64_t allocated_bytes_ = 0;
     const int device_;    // the card this runs on (the main device with one card)
     const int tier_lo_;   // the global layer its tier's layer 0 covers: a tier call's index is il - tier_lo_
     int64_t max_rows_ = 0;               // (token, slot) rows one launch handles

@@ -119,6 +119,7 @@ int SessionRuntime::init_after_input() {
 }
 
 void SessionRuntime::print_info() {
+    std::printf("INFO architecture=%s\n", model_.desc().arch.c_str());
     // continuous: the slots are state slots over a KV pool; every request runs in a slot, a lone one too (its window is
     // the solo window), so no request moves between the solo session and a slot
     const bool continuous = o.batch > 0 && !sessions_[0]->kv_pool_line().empty();

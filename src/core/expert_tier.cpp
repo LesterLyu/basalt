@@ -4,6 +4,7 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/core/memory_usage.hpp"
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/exact_slots.hpp"
@@ -36,6 +37,21 @@
 #include "expert_tier_internal.hpp"
 
 namespace basalt::core {
+
+void ExpertTier::memory_usage(MemoryUsage& usage) const {
+    if (!usage.claim(this)) return;
+    usage.device(main_, "experts", cache_.mapped_bytes() + ext_.mapped_bytes());
+    for (const auto& peer : peers_)
+        usage.device(peer->device(), "expert_helper", peer->cache().mapped_bytes());
+    for (const auto& share : shares_)
+        if (share) share->memory_usage(usage);
+    for (const auto& alloc : ram_allocations_)
+        usage.host["resident_experts"] += alloc.capacity();
+    for (const auto& pin : ram_pins_) {
+        usage.host["pinned_experts"] += pin.registered_bytes;
+        usage.host["locked_experts"] += pin.locked_bytes;
+    }
+}
 
 ExpertTier::ExpertTier(ExpertTierSpec spec) : s_(std::move(spec)) {}
 
