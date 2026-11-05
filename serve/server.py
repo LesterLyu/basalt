@@ -245,7 +245,7 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
                                    engine_words=tuple(file_engine + cli_engine),
                                    vision_exe=a.vision_exe)
         try:
-            cfg.update(modelfile.model_config(spec, a.engine_bin))
+            cfg.update(modelfile.model_config(spec, a.engine_bin, vision_max_tokens=a.vision_max_tokens))
         except (OSError, ValueError, KeyError) as e:
             raise ModelError(f"{a.model}: {e}") from None
         if not a.mock_engine:

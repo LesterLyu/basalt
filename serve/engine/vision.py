@@ -213,6 +213,8 @@ class Vision:
             log = open(log, "a", encoding="utf-8")
             self._owns_log = True
         self._log = log
+        if cfg.get("max_tokens") is not None:
+            args += ["--max-tokens", str(cfg["max_tokens"])]
         self.dir = _vision_dir(cfg["vision_bin"])
         self.spawn = (args, log, env)                   # to start again
         self.stopped = False
@@ -549,6 +551,24 @@ class Vision:
     def _encode_pinned(self, images: list[bytes], pins: list[str]) -> list[tuple[bytes, int]]:
         return [self._encode_one(data, pins) for data in images]
 
+    @staticmethod
+    def _unlink_image(path: Path) -> None:
+        """Allow a short-lived sharing lock to clear before removing an input image."""
+        for attempt in range(8):
+            try:
+                path.unlink(missing_ok=True)
+                return
+            except PermissionError as e:
+                if getattr(e, "winerror", None) not in (32, 33) or attempt == 7:
+                    raise
+                time.sleep(min(0.01 * 2**attempt, 0.1))
+
+    def _unlink_image_quietly(self, path: Path) -> None:
+        try:
+            self._unlink_image(path)
+        except OSError:
+            pass  # a scratch input can outlive this attempt without failing the request
+
     def _encode_one(self, data: bytes, pins: list[str]) -> tuple[bytes, int]:
         rkey = hashlib.sha256(data).hexdigest()[:32]
         raw_keys = getattr(self, "raw_keys", {})
@@ -577,7 +597,7 @@ class Vision:
             try:
                 line = self._enc(img, part)
             finally:                                                   # also when the pipe is gone
-                _unlink_quietly(img)
+                self._unlink_image_quietly(img)
             if not line.startswith("OK"):
                 _unlink_quietly(part)
                 raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
@@ -797,7 +817,7 @@ class EngineVision(Vision):
                             self._media_handles[k] = handle
             finally:
                 for img, part in jobs:
-                    _unlink_quietly(img)
+                    self._unlink_image_quietly(img)
                     _unlink_quietly(part)
             return [results[k] for k in keys]
 

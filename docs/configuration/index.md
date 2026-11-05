@@ -221,6 +221,9 @@ Each idle batch slot keeps its own conversation in RAM outside the `conversation
 
 Diagnostic flags: [diagnostics](diagnostics.md).
 
+`vision-max-tokens` (server, integer, default 4096, minimum 8) limits visual tokens per image for the encoder sidecar;
+a higher value preserves detail and reserves larger encoder buffers. Dynamic vision uses the engine's fixed limit.
+
 ## Control vectors
 
 A GGUF control vector added to the residual stream. The server's `sampling.experimental_speed_projection` switches it for
