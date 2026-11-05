@@ -760,6 +760,13 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     self._json(e.status, responses_error_body(str(e)))
                 else:
                     self._json(e.status, {"error": {"type": "invalid_request_error", "message": str(e)}})
+            except ToolOutputError as e:
+                if path == "/v1/responses":
+                    self._json(502, responses_error_body(str(e), "server_error", code="tool_output_invalid"))
+                elif path == "/v1/messages":
+                    self._json(502, {"type": "error", "error": {"type": "api_error", "message": str(e)}})
+                else:
+                    self._json(502, {"error": {"type": "server_error", "message": str(e)}})
             except ValueError as e:
                 if path == "/v1/responses":
                     self._json(400, responses_error_body(str(e)))

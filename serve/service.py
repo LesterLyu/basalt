@@ -19,6 +19,7 @@ from serve.markup import TOOL_RETRY_MIN_ROOM, ToolMarkupHold, dead_markup_tail, 
 from serve.util.text import IM_END, Detokenizer, StopMatcher, stop_strings
 from serve.engine.image_source import ImageRefused
 from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_REQUEST_BYTES
+from serve.tool_output import ToolOutputError
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, Channels as LogprobChannels, entry as logprob_entry
 from serve.service_core import (KEEPALIVE_S, QUEUE_BEAT_S, QUOTE_CONTINUE_MAX, RATE_SAMPLES, RamShort, ServiceCore,
                                 WRAP_SOFT_MAX, done_line, prompt_tokens_seen, request_timings)
@@ -201,9 +202,17 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
         answered = False                               # any content or tool event emitted (for block-structured dialects)
         stop_list = stop_strings(sampling)
         stops = StopMatcher(stop_list) if stop_list else None
+        answer_parts, has_call, complete_call, repaired = [], False, False, False
 
         def cut(evs):
             """The events with the answer text cut at a stop string, and the answer's own call markup held back."""
+            nonlocal has_call, complete_call
+            for ev in evs:
+                if tools and ev.kind == "content":
+                    answer_parts.append(ev.text or "")
+                elif ev.kind in ("tool_start", "tool_call"):
+                    has_call = True
+                    complete_call |= ev.kind == "tool_call"
             if stops is None:
                 return hold.push(evs)
             out = []
@@ -358,7 +367,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                     run_id, run_n = None, 0             # the token the thinking is repeating, and how often in a row
                     think_fences, think_fence_carry = 0, ""  # ``` fences counted across token boundaries in reasoning
                     reply_at = None                     # the prompt's token count where this reply's own tokens begin (once a pass continues it)
-                    for ev in opening:
+                    for ev in cut(opening):
                         yield "event", ev
                     while True:
                         # answer now stops the engine at its own pace: the tokens it still writes are kept, so the
@@ -513,6 +522,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                                     yield "ping", None
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine
+                                    break
+                                if getattr(parser, "orphaned_tool", False):
+                                    finish = "stop"         # drain before the corrective turn
                                     break
                                 think_stagnated = ""
                                 if parser.state != "reasoning":
@@ -689,6 +701,43 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                                     parser_done, finish = False, "length"
                                     continue
                             break
+                        if (not (wrap or opens or ended_thinking or resumed or quoted) and finish == "stop" and not cancel.is_set()
+                                and not looped and (stops is None or stops.hit is None)):
+                            for ev in cut(parser.finish()):
+                                yield "event", ev
+                            parser_done = True
+                            if stops is not None and stops.hit is not None:
+                                break
+                            if repaired and not complete_call and (has_call or not "".join(answer_parts).strip()):
+                                finish = "error"
+                                raise ToolOutputError("model output is empty or has an incomplete tool call after repair")
+                            if getattr(parser, "incomplete_tool_call", False) and has_call:
+                                finish = "error"
+                                raise ToolOutputError("model output has an incomplete tool call already announced to the client")
+                            if (tools and self.dialect.tool_repair_turn and not has_call
+                                    and self.dialect.tool_repair_needed(parser, "".join(answer_parts))):
+                                if repaired:
+                                    finish = "error"
+                                    raise ToolOutputError("model output still has orphaned tool-call tags after repair")
+                                extra = self.tok.encode(self.dialect.tool_repair_turn, parse_special=True)
+                                retry_prompt = prompt + seg + extra
+                                room = self.engine.max_context - CTX_SLACK - len(retry_prompt)
+                                if max_new <= n or room < 1:
+                                    finish = "error"
+                                    raise ToolOutputError("orphaned tool-call tags; no token or context budget for repair")
+                                max_new = min(max_new, n + room)
+                                prompt = retry_prompt
+                                parser = self.dialect.parser(False, tools, stream_tools=True)
+                                detok = Detokenizer(self.tok, self.marks)
+                                answer_parts.clear()
+                                repaired, closed_early = True, True
+                                finish = "length"
+                                parser_done = False
+                                budget, force, tail, run_id, run_n = None, None, "", None, 0
+                                with self.status_lock:
+                                    st.update(phase="repairing tool output", max_tokens=max_new)
+                                print("[server] warning: orphaned tool-call tags, retrying once", flush=True)
+                                continue
                         if not (wrap or opens or ended_thinking or resumed or quoted) or cancel.is_set():
                             break
                         # budget reached or turn ended in thinking: close it and continue; the next prompt extends this

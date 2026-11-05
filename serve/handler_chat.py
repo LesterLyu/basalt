@@ -19,7 +19,8 @@ from serve.api.openai import checked_n, checked_return_progress, checked_stream_
 from serve.api.responses import ResponsesError
 from serve.prompt import primed
 from serve.service import _debug_req
-from serve.api.structured import anthropic_format, check_format
+from serve.api.structured import StructuredOutputError, anthropic_format, check_format, prepare_tool_format
+from serve.tool_output import ToolOutputError
 from serve.util.text import stop_strings
 from serve.handler_body import _checked_max_tokens, _clean_log_token
 
@@ -120,6 +121,10 @@ class ChatRoutes:
         if not req.get("stream"):
             try:
                 result = responses_api.collect(items)
+            except ToolOutputError as e:
+                return self._json(502, responses_error_body(str(e), "server_error", code="tool_output_invalid"))
+            except StructuredOutputError as e:
+                return self._json(502, responses_error_body(str(e), "server_error", code="structured_output_failed"))
             except EngineDied as e:
                 return self._json(503, responses_error_body(self._died(e), "server_error",
                                                             code="server_error"))
@@ -163,6 +168,10 @@ class ChatRoutes:
                 self.wfile.flush()
         except OSError:
             cancel.set()                                 # client left: stop the engine
+        except ToolOutputError as e:
+            self._responses_failed(asm, str(e), "tool_output_invalid", send)
+        except StructuredOutputError as e:
+            self._responses_failed(asm, str(e), "structured_output_failed", send)
         except EngineDied as e:                          # mid-stream: response.failed
             self._responses_failed(asm, self._died(e), "server_error", send)
         except ValueError as e:                          # engine ERR after the stream started
@@ -197,8 +206,11 @@ class ChatRoutes:
         except ValueError as e:
             raise ResponsesError(str(e), "tool_choice") from None
         kw = responses_api.template_kwargs(req)
+        validator = None
         try:
-            check_format(responses_api.text_format(req))
+            fmt = responses_api.text_format(req)
+            if check_format(fmt) and tools:
+                messages, validator = prepare_tool_format(fmt, messages)
         except ValueError as e:
             raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
         try:
@@ -251,7 +263,7 @@ class ChatRoutes:
         _debug_req("responses", req, messages, tools, max_new, thinking, len(ids))
         include = req.get("include") if isinstance(req.get("include"), list) else []
         asm = responses_api.Assembler(req, self.svc.model, len(ids), names,
-                                      "reasoning.encrypted_content" in include, rid=self.live.id)
+                                      "reasoning.encrypted_content" in include, validator, rid=self.live.id)
         return ids, thinking, tools, max_new, asm, req, force
 
     def _anthropic(self, req):
