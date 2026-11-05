@@ -170,6 +170,7 @@ public:
         // continuous: the slots are state slots over a KV pool; every request runs in a slot, a lone one too (its window is
         // the solo window), so no request moves between the solo session and a slot
         const bool continuous = o.batch > 0 && !sessions_[0]->kv_pool_line().empty();
+        std::printf("INFO architecture=%s\n", model_.desc().arch.c_str());
         const std::string slots = o.batch > 0 ? " batch_slots=" + std::to_string(o.batch) + " slot_cache=" +
                                                     std::to_string(o.prompt_cache > 0 ? 1 : 0) + " slot0_solo=1 solo_any_slot=1" +
                                                     (continuous ? " continuous=1" : "") + (slot_logit_bias() ? " slot_bias=1" : "")
@@ -198,6 +199,10 @@ public:
     int64_t preempted_total_ = 0;
     bool slot_ready(int b) override { return (size_t) b >= pool_ready_.size() || pool_ready_[(size_t) b]; }
     basalt::model::ModelSession& slot_session(int b) override { return *sessions_[(size_t) b]; }
+    void memory_usage(basalt::core::MemoryUsage& usage) const override {
+        model_.memory_usage(usage);
+        for (const auto& s : sessions_) s->memory_usage(usage);
+    }
     void probe_command(const std::string& line, std::string& e) override {
         basalt::program::ProbeEnv env;
         if (const basalt::model::Result r = session().probe_env(env); !r.ok()) { e = "PROBE: " + r.message; return; }
@@ -1526,7 +1531,7 @@ public:
     void on_token(int32_t tok) {
         if (rt_.sfx) rt_.sfx->append(tok);
     }
-    void count_round() {}
+    void count_round() { rt_.report_memory(); }
     // The next window's drafts start before this window's tokens go out, which run in their shadow.
     template <class After>
     bool draft_next(int T, int a, int e0, int, bool, bool, bool will_draft, After& after_launch) {

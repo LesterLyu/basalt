@@ -102,6 +102,13 @@ public:
         if (h_c_) cudaFreeHost(h_c_);
     }
 
+    void memory_usage(core::MemoryUsage& usage) const override {
+        for (int c = 0; c < nc_; ++c) {
+            const Card& cd = cd_[c];
+            usage.device(dev_[c], "long_prefill", cd.allocated_bytes + cd.stage_raw_bytes);
+            if (cd.ffn) cd.ffn->memory_usage(usage);
+        }
+    }
     bool init(std::string& err) {
         const size_t n = (size_t) g_.n_embd, C = (size_t) cap_;
         const size_t cols = (size_t) m_.pack().engram.hash.n_cols() * 256;
@@ -130,6 +137,7 @@ public:
                 void* v = nullptr;
                 if (cudaMalloc(&v, count * sizeof(*p)) != cudaSuccess) return false;
                 cd.allocs.push_back(v);
+                cd.allocated_bytes += count * sizeof(*p);
                 p = (std::remove_reference_t<decltype(p)>) v;
                 return true;
             };
@@ -507,6 +515,7 @@ private:
     struct Card {
         std::unique_ptr<PrefillFfn> ffn;
         std::vector<void*> allocs;
+        uint64_t allocated_bytes = 0;
         bool batch_open = false;   // this card's ops hold this read's batched attention
         float *x = nullptr, *x2 = nullptr, *cur = nullptr, *normed = nullptr, *attn = nullptr, *moe = nullptr,
               *sh = nullptr, *sum = nullptr, *coef_a = nullptr, *coef_f[2] = {nullptr, nullptr}, *hc_ws = nullptr,

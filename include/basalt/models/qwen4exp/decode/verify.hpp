@@ -199,6 +199,7 @@ public:
     /// The current card's one-time kernel checks and tables (and the kernel modules they load), which `init` needs: a
     /// start runs it before the expert cache is sized, so the free memory the cache is sized from has them out.
     static void prepare_device();
+    uint64_t scratch_bytes() const { return arena_ ? arena_held_ : 0; }
     /// The window capacity in rows given to init.  A batch planner must never build a window with more rows than this;
     /// kVerifyMaxT only bounds the graphs, not this verifier.
     int max_t() const { return max_t_; }

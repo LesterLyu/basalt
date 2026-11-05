@@ -175,6 +175,7 @@ public:
     int init();
     int init_slots();
     int batch_check(basalt::model::Started& started);
+    void memory_usage(basalt::core::MemoryUsage& usage) const;
 
 private:
     friend class Session;

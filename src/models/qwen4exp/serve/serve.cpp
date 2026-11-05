@@ -17,12 +17,13 @@ namespace {
 // before (the engine's own placement of every byte), so plan and attach have nothing left to do.
 class ServedModel final : public basalt::model::LoadedModel {
 public:
-    ServedModel(int64_t n_vocab, int64_t n_embd, int64_t n_layers) {
+    ServedModel(const Engine& engine, int64_t n_vocab, int64_t n_embd, int64_t n_layers) : engine_(engine) {
         desc_.arch = "qwen4exp";
         desc_.n_vocab = n_vocab;
         desc_.n_embd = n_embd;
         desc_.n_layers = n_layers;
     }
+    void memory_usage(basalt::core::MemoryUsage& usage) const override { engine_.memory_usage(usage); }
     const basalt::model::ModelDesc& desc() const override { return desc_; }
     basalt::model::Result plan(const basalt::model::LoadRequest&, basalt::core::LoadPlan&,
                                std::vector<std::unique_ptr<basalt::model::ModelSession>>&) override {
@@ -33,6 +34,7 @@ public:
     }
 
 private:
+    const Engine& engine_;
     basalt::model::ModelDesc desc_;
 };
 
@@ -317,7 +319,7 @@ int Engine::serve() {
     const int n = std::max(o.batch, 1);
     slot_shared.set_slots(n);
     basalt::model::Started started;
-    started.model = std::make_unique<ServedModel>(n_vocab, g.n_embd, g.n_layers);
+    started.model = std::make_unique<ServedModel>(*this, n_vocab, g.n_embd, g.n_layers);
     for (int b = 0; b < n; ++b) started.sessions.push_back(std::make_unique<Session>(*this, b));
     const basalt::model::ModelAdapter* adapter = basalt::model::find_adapter("qwen4exp");
     if (adapter == nullptr) {

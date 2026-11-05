@@ -120,6 +120,7 @@ IndexMode index_mode(int il) { return il == 20 ? IndexMode::Level1 : il > 20 ? I
 // for a batch window of DsModel::batch_rows() rows.
 struct CardScratch {
     int dev = 0;
+    uint64_t device_bytes = 0;
     std::vector<void*> dev_allocs, host_allocs;
     void *xq = nullptr, *xq2 = nullptr, *cws = nullptr;
     float *kvraw = nullptr, *qr = nullptr, *q = nullptr, *attn = nullptr, *oa = nullptr, *mws = nullptr;
@@ -149,6 +150,7 @@ struct CardScratch {
         if (cudaMalloc(&v, bytes) != cudaSuccess) return false;
         cudaMemset(v, 0, bytes);
         dev_allocs.push_back(v);
+        device_bytes += bytes;
         *p = v;
         return true;
     }
@@ -176,6 +178,13 @@ public:
         for (void* p : allocs_) cudaFree(p);
     }
 
+    void memory_usage(core::MemoryUsage& usage) const override {
+        usage.device(dev_, "kv_state", kv_backing());
+        usage.device(dev_, "scratch", allocated_bytes_);
+        if (sc_ && usage.claim(sc_.get())) usage.device(dev_, "scratch", sc_->device_bytes);
+        if (batch_) batch_->memory_usage(usage);
+        if (tier_) tier_->memory_usage(usage);
+    }
     bool init(uint64_t extra_fixed, std::string& err) {
         core::OnDevice here(dev_);
         const int nl = g_.n_layers;
@@ -234,6 +243,7 @@ public:
                 cws_l_[il] = carve(compress_workspace_bytes());
             }
         }
+        state_bytes_ = allocated_bytes_;
         float tab[kRopePairs];
         rope_freq_table(RopeParams{}, tab);
         if (!alloc((void**) &freq_[0], sizeof(tab))) return oom(err);
@@ -1593,6 +1603,7 @@ private:
         if (cudaMalloc(&v, bytes) != cudaSuccess) return false;
         cudaMemset(v, 0, bytes);
         allocs_.push_back(v);
+        allocated_bytes_ += bytes;
         *p = v;
         return true;
     }
@@ -1607,6 +1618,8 @@ private:
     const Geometry& g_;
     std::unique_ptr<AttnBatch> batch_;
     std::vector<void*> allocs_;
+    uint64_t allocated_bytes_ = 0;
+    uint64_t state_bytes_ = 0;
     std::vector<uint8_t*> ring_, comp_kv_, comp_ik_;
     std::vector<core::PooledKv> pk_;   // [layer] a kv-source layer's comp_kv_ and comp_ik_, counted in rows
     core::PooledKv fixed_;             // the conversation's rings, compressor state and positions (and the session's add_fixed)

@@ -218,6 +218,7 @@ Flow Runtime::dispatch() {
                 const BusyScope busy_scope("park idle");
                 parking = park_idle_engine(pe);
             }
+            report_memory();
             if (!pe.empty()) { std::printf("ERR %s\n", pe.c_str()); return Flow::error; }
             prefault_during_idle();
             if (!parking) break;

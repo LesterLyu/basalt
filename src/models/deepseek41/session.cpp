@@ -65,6 +65,7 @@ constexpr int kMaxWindow = kMaxT;   // rows one session's decode window verifies
 // keeps only what lives with its conversation (its logits and drafter rows: fixed regions of the pool).
 struct WindowRows {
     int dev = 0;
+    uint64_t device_bytes = 0, host_bytes = 0;
     std::vector<void*> dev_allocs, host_allocs;
     float *x = nullptr, *x2 = nullptr, *cur = nullptr, *normed = nullptr, *attn_out = nullptr, *moe_out = nullptr,
           *sh_out = nullptr, *ffn_sum = nullptr, *coef_a = nullptr, *coef_f[2] = {nullptr, nullptr}, *hc_ws = nullptr,
@@ -85,6 +86,7 @@ struct WindowRows {
         void* v = nullptr;
         if (cudaMalloc(&v, count * sizeof(*p)) != cudaSuccess) return false;
         dev_allocs.push_back(v);
+        device_bytes += count * sizeof(*p);
         p = (P*) v;
         return true;
     }
@@ -93,6 +95,7 @@ struct WindowRows {
         void* v = nullptr;
         if (cudaMallocHost(&v, count * sizeof(*p)) != cudaSuccess) return false;
         host_allocs.push_back(v);
+        host_bytes += count * sizeof(*p);
         p = (P*) v;
         return true;
     }
@@ -155,6 +158,20 @@ public:
         if (stream_) cudaStreamDestroy(stream_);
     }
 
+    void memory_usage(core::MemoryUsage& usage) const override {
+        for (int c = 0; c < nc_; ++c) {
+            usage.device(cs_[(size_t) c].dev, "scratch", allocated_bytes_[(size_t) c]);
+            if (op_[(size_t) c]) op_[(size_t) c]->memory_usage(usage);
+            const auto& rows = rows_[(size_t) c];
+            if (rows && usage.claim(rows.get())) {
+                usage.device(rows->dev, "scratch", rows->device_bytes);
+                usage.host["decode_workspace"] += rows->host_bytes;
+            }
+        }
+        if (prefill_) prefill_->memory_usage(usage);
+        if (vis_) usage.device(m_.device(), "vision", vis_->device_bytes());
+        if (drafter_) usage.device(drafter_->device(), "dspark", drafter_->device_bytes());
+    }
     bool init(std::string& err) {
         nc_ = m_.cards() > 1 ? 2 : 1;
         split_ = nc_ > 1;
@@ -395,6 +412,7 @@ public:
         void* v = nullptr;
         if (cudaMalloc(&v, count * sizeof(*p)) != cudaSuccess) return false;
         allocs_.push_back(v);
+        allocated_bytes_[(size_t) card_] += count * sizeof(*p);
         p = (P*) v;
         return true;
     }
@@ -1555,6 +1573,7 @@ private:
             void* v = nullptr;
             if (cudaMalloc(&v, bytes) != cudaSuccess) { err = "out of device memory for a logit bias"; return false; }
             allocs_.push_back(v);
+            allocated_bytes_[(size_t) card_] += bytes;
             dev = (float*) v;
         }
         // on the sampling stream, so the draw that reads it is ordered after the upload
@@ -1654,6 +1673,7 @@ private:
                     return false;
                 }
                 allocs_.push_back(v);
+                allocated_bytes_[(size_t) card_] += (size_t) kHistoryCap * kMaxWindow * sizeof(int32_t);
                 d_hist_ = (int32_t*) v;
             }
             const int32_t* src = r.history + (size_t) first_row * (size_t) src_len + (size_t) (src_len - history_len_);
@@ -2699,6 +2719,7 @@ private:
     int vis_merge_ = 3, vis_min_pixels_ = 0;
     bool vis_borrowed_ = false;
     std::vector<void*> allocs_;
+    uint64_t allocated_bytes_[2] = {};
     std::vector<int32_t> hist_;
     std::string dump_dir_, err_;
     int64_t whole_from_ = 0;   ///< the first position to save at or go back to, after a read that left rows short (prefillp::whole_from)

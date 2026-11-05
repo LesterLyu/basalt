@@ -20,6 +20,8 @@
 #include "basalt/program/grammar/reply_form.hpp"
 #include "basalt/program/grammar/tool_form.hpp"
 
+#include "basalt/core/memory_usage.hpp"
+
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -464,6 +466,7 @@ public:
     virtual uint64_t prompt_room_wanted(int64_t tokens) { (void) tokens; return 0; }
     /// Between windows, once caches gave room back: the experts take what is free.
     virtual void kv_room_take() {}
+    virtual void memory_usage(core::MemoryUsage&) const {}
     /// An elastic KV's ceiling (core/elastic_kv.hpp): the positions the session can back before the expert cache would go below
     /// the slots a prompt chunk needs; -1 without an elastic KV.
     virtual int64_t kv_ceiling() { return -1; }
@@ -520,6 +523,7 @@ public:
     /// Card `card`'s part of a several-card run once loaded (0 = the main card), for the start line after the load
     /// (model/multi_gpu.hpp gpu_parts_line): the peer's report when the model has one; empty: nothing to say.
     virtual std::string gpu_report(int card) const { return peer() ? peer()->peer_report((size_t) card) : std::string(); }
+    virtual void memory_usage(core::MemoryUsage&) const {}
 };
 
 /// A started model and its sessions.

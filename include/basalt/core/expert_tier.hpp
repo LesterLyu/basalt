@@ -134,6 +134,8 @@ struct ExpertTierSpec {
     float route_prior = 0.0f;
 };
 
+struct MemoryUsage;
+
 // The word a model's weighted sum waits for on its own stream: armed with the value the sum was queued behind, the
 // host writes it once the CPU pool's and any second card's rows landed - or on any way out of the block, so a stream
 // never waits for good. The fence matters: what the host wrote before the word must be visible to the work queued
@@ -363,6 +365,7 @@ public:
     /// n_embd zeros on the main card: the output row of a dropped entry.
     const float* zero_row() const { return zero_row_; }
 
+    void memory_usage(MemoryUsage& usage) const;
     void report(const char* tag) const;
     /// The routed experts so far: hits of the main card's slots, those plus the CPU's, a bus copy's or the second card's.
     int64_t hits() const { return hits_; }

@@ -69,7 +69,7 @@ class UnparsedStdout(unittest.TestCase):
         buf = io.StringIO()
         for line in ("T 5\n", "DONE 1 2 3 4 stop\n", "ERR x\n", "BT 0 1\n", "PROMPT 1 128\n",
                      "PROMPT ERR bad\n", "PMATCH 1 64:64 0:0\n", "auto flags: a 1\n",
-                     "TRACE path=/tmp/x.json\n", "TRACE ERR off\n", "\n", "  \n"):
+                     "MEMORY {}\n", "TRACE path=/tmp/x.json\n", "TRACE ERR off\n", "\n", "  \n"):
             log_unparsed(line, buf)
         self.assertEqual(buf.getvalue(), "")
         log_unparsed("trap", buf)
