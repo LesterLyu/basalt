@@ -50,6 +50,9 @@ Logits equal a build that keeps those rounded values in fp16 caches, bit for bit
 - **Clamped SwiGLU** (routed and shared): gate capped, up clamped to ±limit, `silu(gate) * up` in fp32.
 - **STQ `v8` GPU modes:** Supported on single GPU, two-GPU `--gpu-mode split`, and multi-GPU `--gpu-mode peer` (including `-DPEER_ADA=ON`). Peer decode runs the same `exl3_expert_grouped_v8` float-activation kernel as the main card (bitwise identical per expert); peer prefill runs the same fused (`<= 24` rows) and FP16-dequant + GEMM (`> 24` rows) kernels over peer-homed and rate-balanced RAM experts, matching single-card prefill within FP16 GEMM rounding.
 
+Windows host-registration and peer-capacity checks change transport and placement, not weight bytes or kernel arithmetic.
+The peer kernel parity check compares the same expert on both cards; changing placement still has the rounding effects above.
+
 ## Prompt path
 
 Prompt chunks run MMQ products (q8_1, int8 mma, fp32 accumulation). Against decode they change numerics:
