@@ -234,6 +234,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     const Geometry& g = pack_.geo;
     const int lo = tier_lo_[(size_t) card], n = tier_n_[(size_t) card];
     core::ExpertTierSpec s;
+    s.gpu_single_miss = tiers_.gpu_single_miss;
     s.area = "basalt deepseek41";
     s.name = "deepseek41";
     s.n_layers = n;

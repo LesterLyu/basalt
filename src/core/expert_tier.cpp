@@ -1753,6 +1753,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     // permanent admission behind earns_slot() so burst misses stream through scratch without thrashing warm LRU.
     const bool protect_lru = s_.admit_uses > 0 || win_tok >= 4;
     int left = core::policy::adaptive_bus_count(np, nf, bus_share_[regime].load(std::memory_order_relaxed));
+    if (s_.gpu_single_miss && np == 1 && nf == 0) left = 1;
     // A second card fetches a link-weighted share of the bus's misses over its own link into a scratch slot and computes
     // them there (half on symmetric links; proportionally less/more on asymmetric PCIe topologies). Their main card slots
     // are claimed all the same (when they earn one), filled behind the window's work as a promotion is.
