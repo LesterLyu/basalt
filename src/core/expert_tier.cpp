@@ -95,6 +95,7 @@ ExpertTier::~ExpertTier() {
 }
 
 bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& reads, std::string& err) {
+    cudaGetDevice(&device_);
     n_layers_ = s_.n_layers;
     n_expert_ = s_.n_expert;
     uint64_t one_each = 0, one_each_ram = 0, max_blob = 0;   // bytes of one slot in every layer, of one RAM place in every layer

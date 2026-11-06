@@ -50,6 +50,9 @@ Logits equal a build that keeps those rounded values in fp16 caches, bit for bit
 - **Clamped SwiGLU** (routed and shared): gate capped, up clamped to ±limit, `silu(gate) * up` in fp32.
 - **STQ `v8` GPU modes:** Supported on single GPU and multi-GPU `--gpu-mode split`; `--gpu-mode peer` is refused because peer kernels take `q8_1` activations and uniform per-layer strides.
 
+Windows host-registration and peer-capacity checks change transport and placement, not weight bytes or kernel arithmetic.
+The peer kernel parity check compares the same expert on both cards; changing placement still has the rounding effects above.
+
 ## Prompt path
 
 Prompt chunks run MMQ products (q8_1, int8 mma, fp32 accumulation). Against decode they change numerics:
