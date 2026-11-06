@@ -666,6 +666,9 @@ uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
 void ExpertTier::set_free_floor(int64_t mib) { free_floor_ = mib < 0 ? start_floor_ : (uint64_t) mib << 20; }
 
 void ExpertTier::report(const char* tag) const {
+    if (profile_peer_exchange_)
+        basalt::log::info(s_.area.c_str(), "peer exchange %s: count=%llu d2h_submit_ms=%.3f h2d_submit_ms=%.3f",
+                          tag, (unsigned long long) peer_exchanges_, peer_read_ns_ / 1e6, peer_write_ns_ / 1e6);
     const int64_t n = hits_ + cpu_ + fetched_ + peer_hits_;
     if (n == 0) return;
     basalt::log::info(s_.area.c_str(), "TIER %s: %lld lookups: %.1f%% VRAM, %.1f%% second card, %.1f%% bus copy, %.1f%% CPU (file %.1f%%); promoted %lld, dropped %lld, bus %.0f%%/%.0f%%", tag,

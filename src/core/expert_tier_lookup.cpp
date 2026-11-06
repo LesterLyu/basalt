@@ -526,15 +526,27 @@ void ExpertTier::mark_gap(cudaStream_t main) {
 void ExpertTier::issue_peer(int layer, int pieces) {
     const uint64_t P = core::policy::kPieceBytes;
     // the slot's bytes out first, then the incoming expert's in: the stream keeps the order
+    const auto copy_start = [&] {
+        return profile_peer_exchange_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    };
+    const auto elapsed = [&](std::chrono::steady_clock::time_point start) {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+    };
     const auto piece = [&](PeerMove& m) {
+        const auto start = copy_start();
         if (m.out_off < m.out_bytes) {
             peer_for(m.layer)->slot_out(m.slot, m.to, m.out_off, std::min(P, m.out_bytes - m.out_off));
+            if (profile_peer_exchange_) peer_read_ns_ += elapsed(start);
             m.out_off += P;
             return;
         }
         peer_for(m.layer)->slot_in(m.slot, m.from, m.in_off, std::min(P, m.in_bytes - m.in_off));
         m.in_off += P;
-        if (m.in_off >= m.in_bytes) m.in_mark = peer_for(m.layer)->mark_in();   // that card's own mark
+        if (profile_peer_exchange_) peer_write_ns_ += elapsed(start);
+        if (m.in_off >= m.in_bytes) {
+            m.in_mark = peer_for(m.layer)->mark_in();
+            if (profile_peer_exchange_) ++peer_exchanges_;
+        }
     };
     for (PeerMove& m : peer_moves_)
         if (m.layer == layer)

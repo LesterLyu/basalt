@@ -5,6 +5,7 @@
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/core/memory_usage.hpp"
+#include <cstdlib>
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/exact_slots.hpp"
@@ -102,6 +103,8 @@ uint64_t ExpertTier::least_free(const ExpertTierSpec& spec, const Reserve& reser
 
 bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& reads, std::string& err) {
     cudaGetDevice(&device_);
+    const char* profile = std::getenv("BASALT_DS_PROFILE_PEER_EXCHANGE");
+    profile_peer_exchange_ = s_.name == "deepseek41" && profile && profile[0] == '1' && profile[1] == '\0';
     n_layers_ = s_.n_layers;
     n_expert_ = s_.n_expert;
     uint64_t one_each = 0, one_each_ram = 0, max_blob = 0;   // bytes of one slot in every layer, of one RAM place in every layer
