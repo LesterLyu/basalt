@@ -230,6 +230,9 @@ dmtp-weights.help = "the dmtp drafter's projections: nvfp4 (default) or bf16 (an
 draft-vocab.flag = {value = "FILE", type = "string", models = ["inkling2"]}
 draft-vocab.help = "the token list the DFlash 2 drafter scores (default: the model's list shipped in\ndata/draft-vocab; none = the whole vocabulary)"
 draft-vocab.doc = {type = "file or `none`", default = "the shipped `data/draft-vocab/inkling2-dflash2.txt`", text = "Inkling 2 Mini only. The token list the DFlash 2 drafter scores; `none` scores the whole vocabulary."}
+ds-gpu-single-miss.flag = {type = "switch", models = ["deepseek41"]}
+ds-gpu-single-miss.help = "Try the main GPU for a lone RAM expert miss (default: CPU)."
+
 draft-experts.flag = {value = "N", type = "int", default = 32, models = ["deepseek41", "ernie55"]}
 draft-experts.help = "a DSpark drafter's experts per stage, by model (docs/configuration): one that keeps\nthe N most routed by the shipped ranking takes 32, 64, 96 or 128 (default {default}; 0 = all);\none that caches hot experts on the main card takes its slots, 0 to 128 (more is 128;\ndefault and any negative N: sized by the card's free VRAM)"
 draft-experts.doc = {type = "DeepSeek: 32, 64, 96, 128, or 0; ERNIE-5.5-Flash: 0 to 128", default = "DeepSeek 32; ERNIE-5.5-Flash sized by the main card's free VRAM", text = "DeepSeek and ERNIE-5.5-Flash. DeepSeek: experts each drafter stage keeps (`0` = all 128). ERNIE-5.5-Flash: hot drafter experts each stage caches on the main card (`0`: none; a larger value is 128; a negative one is the default)."}

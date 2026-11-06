@@ -83,8 +83,9 @@ public:
 
 
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
-        if (row.id != model::Flag::draft_experts) return false;
-        o.draft_experts = (int) value.number;
+        if (row.id == model::Flag::draft_experts) o.draft_experts = (int) value.number;
+        else if (row.id == model::Flag::ds_gpu_single_miss) o.gpu_single_miss = true;
+        else return false;
         return true;
     }
 
