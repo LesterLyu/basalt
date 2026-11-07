@@ -77,6 +77,12 @@ void last_look_dump(const char* why);
 
 enum class Flow { proceed, next, quit, error };
 
+inline void report_row_wait(int slot, double us, int64_t produced) {
+    if (us > 0 && produced > 0)
+        basalt::log::info("basalt serve", "slot %d decode Engram wait %.3f ms / %lld output tokens = %.4f ms/token",
+                          slot, us / 1000, (long long) produced, us / (1000 * (double) produced));
+}
+
 struct SlotWin;
 
 // Below this much free VRAM a later allocation (a first-used window's buffers, the desktop, another program) can make
@@ -406,6 +412,7 @@ public:
         int64_t p = 0;                 ///< its position
         int64_t produced = 0, max_new = 0;
         int64_t drawn0 = 0;            ///< the reply's tokens before this run: its draws count on from them
+        double row_wait_us = 0;
         Clock::time_point t0;
         struct DecodeTiming {
             basalt::core::DecodeHostTiming::AdaptStats adapt0;

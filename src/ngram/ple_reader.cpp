@@ -674,7 +674,7 @@ bool PleReader::ready(Ticket t) const {
     return it == m.tickets.end() || it->second.pending == 0 || !m.error.empty();
 }
 
-bool PleReader::collect(Ticket t, std::string& err) {
+bool PleReader::collect(Ticket t, std::string& err, double* total_wait_us) {
     Impl& m = *impl_;
     const double start = now_us();
     std::unique_lock<std::mutex> lk(m.mu);
@@ -704,7 +704,9 @@ bool PleReader::collect(Ticket t, std::string& err) {
         return false;
     }
     for (const auto& [row, dst] : it->second.split) m.cache.insert(row, dst);
-    m.stats.wait_us += now_us() - start;
+    const double elapsed = now_us() - start;
+    m.stats.wait_us += elapsed;
+    if (total_wait_us) *total_wait_us += elapsed;
     m.tickets.erase(it);
     return true;
 }

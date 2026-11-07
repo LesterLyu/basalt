@@ -137,6 +137,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.d = {};
     w.d.tokens = w.win.data();
     w.d.n_tokens = T;
+    w.d.row_wait_us = &sl.row_wait_us;
     w.d.pos = sl.p;
     (T > 1 ? w.d.row_tokens : w.d.next_token) = w.out.data();
     w.tree_acc = -1;
@@ -477,6 +478,7 @@ void Runtime::end_slot(int b, const char* fin) {
     BSlot& sl = bs[(size_t) b];
     for (const std::string& l : gaps.take_lines()) basalt::log::raw_text(l);   // the last gap warning lines first
     if (const std::string sum = gaps.take_request_summary(b); !sum.empty()) basalt::log::raw_text(sum);
+    report_row_wait(b, sl.row_wait_us, sl.produced);
     // the request's expert lookups (hits, lookups, offloaded): the windows it ran in, shared ones counted for each slot
     const SlotTally* tl = stats.slot(b);
     const LookupCounts lc = tl != nullptr ? tl->look : LookupCounts{};
