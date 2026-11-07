@@ -381,6 +381,9 @@ mmap-experts.doc = {type = "switch", default = "off", text = "Flash-Next only. U
 shared-expert-arena.flag = {value = "FILE", type = "string", models = ["qwen4exp"]}
 shared-expert-arena.help = "back the resident arena with one MAP_SHARED file.\nPut this file on /dev/shm, not ordinary SSD storage.\nA small header binds an existing backing file to the same model."
 shared-expert-arena.doc = {type = "file path", default = "off", text = "Flash-Next only. One shared file for the resident arena across processes (put it on `/dev/shm`)."}
+full-resident-experts.flag = {models = ["qwen4exp"]}
+full-resident-experts.help = "keep all experts in the resident RAM arena, including GPU copies"
+full-resident-experts.doc = {type = "switch", text = "Keep the entire expert arena resident in RAM. The RAM guard still applies."}
 resident-cpu-experts.flag = {models = ["qwen4exp"]}
 resident-cpu-experts.help = "with mmap and a static profile, keep the experts the GPU cache does not\nhold resident in ordinary RAM (and the prompt path's lend region as far as\nRAM allows); adaptive swaps exchange them, so none is read from the file again."
 resident-cpu-experts.doc = {type = "switch", default = "off (implied by `resident-experts`)", text = "Flash-Next only. With `mmap-experts`: keep RAM-resident experts in ordinary RAM."}

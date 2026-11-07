@@ -147,6 +147,10 @@ namespace, supply its `namespace` alongside its `name`. The server offers only t
 
 ## Expert cache and memory
 
+`full-resident-experts` (Flash-Next engine, switch, off by default) keeps every expert in RAM, including GPU copies.
+It cannot be combined with mmap/complement modes. The full-arena RAM guard still applies; `prefill auto` uses
+the pack's normal chunk ceiling, bounded by the expert cache's lendable capacity.
+
 When every expert has a RAM or GPU copy, serving releases its expert file view after loading. PLE can keep reading
 its embedded table directly; copy fallbacks use a bounded direct-read buffer, and pointer fallbacks restore the view.
 
