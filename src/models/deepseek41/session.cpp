@@ -51,6 +51,7 @@ namespace {
 constexpr int kLendTierTokens = 4096;   // a prompt this long reads without the VRAM tier, in larger chunks
 constexpr int kStepTailTokens = 48;     // a short prompt/tail below this runs decode windows beside the tier instead of lending it
 constexpr int kStqStepTailTokens = 128; // STQ/EXL3 packs use a wider decode-window tail threshold to avoid lending the VRAM tier
+constexpr int kStepFallbackTokens = 256; // use decode windows for short prompts when no prefill workspace fits
 
 #define DS_CUDA(call)                                                                                   \
     do {                                                                                                \
@@ -170,6 +171,7 @@ public:
         }
         if (prefill_) prefill_->memory_usage(usage);
         if (vis_) usage.device(m_.device(), "vision", vis_->device_bytes());
+        usage.host["decode_workspace"] += host_allocated_bytes_ + hist_.capacity() * sizeof(int32_t);
         if (drafter_ && usage.claim(drafter_.get()))
             usage.device(drafter_->device(), "dspark", drafter_->device_bytes());
     }
@@ -202,6 +204,7 @@ public:
                 return false;
             }
             erow_h_.push_back(h);
+            host_allocated_bytes_ += cols * W * sizeof(float);
         }
         if (cudaHostAlloc((void**) &h_next_, (size_t) W * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess ||
             cudaHostAlloc((void**) &h_emb4_, (size_t) kHcMult * (size_t) g_.n_embd * W * sizeof(float),
@@ -209,6 +212,7 @@ public:
             err = "out of pinned host memory for the session";
             return false;
         }
+        host_allocated_bytes_ += W * sizeof(int32_t) + (size_t) kHcMult * g_.n_embd * W * sizeof(float);
         // One pass per card: the first builds card 0's state in the members, set_card keeps it while the second
         // builds card 1's, and the session is back on card 0 when they are done.
         if (!init_drafter(err)) return false;   // first: the cards' regions hold its feature rows
@@ -617,13 +621,12 @@ public:
             {
                 if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
                 open_prompt_path(plan_tokens);
-                if (plan_tokens >= kLendTierTokens) lend_tiers();
                 // the caches take their memory before the prompt workspaces do
                 if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
                 if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
                     // a long context's caches left no room: a short prompt/tail runs decode windows
                     // beside the hot VRAM tier without lending it; a longer read borrows the tier's memory
-                    if (r.n_tokens < step_tail) {
+                    if (r.n_tokens < kStepFallbackTokens) {
                         if (short_prompt_) {
                             short_prompt_ = false;
                             if (!r.more) in_prompt_ = false;
@@ -1360,16 +1363,22 @@ private:
         }
         // the reserve stays free through the read: the chunk halves to fit above it
         std::string te;
-        uint64_t floor_b = 0;
-        for (int c = 0; c < nc_; ++c)
-            if (const core::ExpertTier* tier = op_[(size_t) c]->expert_tier(te)) floor_b = std::max(floor_b, tier->free_floor());
+        uint64_t floor_b = 0, loanable = UINT64_MAX;
+        core::ExpertTier* tiers[2] = {};
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice on(m_.card_device(c));
+            tiers[c] = op_[(size_t) c]->expert_tier(te);
+            if (const auto* tier = tiers[c]) floor_b = std::max(floor_b, tier->free_floor());
+            loanable = std::min(loanable, tiers[c] ? tiers[c]->loanable_bytes() : 0);
+        }
         const bool beside = short_prompt_;
         const uint64_t margin = std::max(beside ? prefillp::kShortMargin : prefillp::kMargin, floor_b);
         // a short read keeps its reusable 1024-token workspace when the tiers leave room for it; when they do not,
         // plan for its own size: the chunk this prompt needs may be smaller and still fit beside them, so the run
         // reads it without lending the VRAM expert tier
         int plan_t = beside ? prefillp::kShortChunk : tokens;   // the token count the standing plan was made for
-        prefillp::Fit fit = prefillp::plan_chunk(d, free_b, margin, plan_t, m_.tiers().prefill_chunk);
+        const uint64_t budget = short_prompt_ ? free_b : free_b + loanable;
+        prefillp::Fit fit = prefillp::plan_chunk(d, budget, margin, plan_t, m_.tiers().prefill_chunk);
         if (beside && !fit.chunk && tokens < plan_t) {
             plan_t = tokens;
             fit = prefillp::plan_chunk(d, free_b, margin, plan_t, m_.tiers().prefill_chunk);
@@ -1380,6 +1389,18 @@ private:
         }
         for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap /= 2) {
             std::string e;
+            if (!beside) {
+                const uint64_t need = prefillp::chunk_bytes(d, cap, plan_t) + margin;
+                bool available = true;
+                for (int c = 0; c < nc_; ++c) {
+                    core::OnDevice on(m_.card_device(c));
+                    uint64_t free = 0;
+                    if (core::device_memory(m_.card_device(c), free, total_b, e) && free >= need) continue;
+                    auto* tier = tiers[c];
+                    if (!tier || !tier->lend(need - tier->free_floor())) available = false;
+                }
+                if (!available) continue;
+            }
             LayerOps* ops_a[2] = {op_[0].get(), op_[1].get()};
             void* sts[2] = {stream_on(0), stream_on(head_)};
             prefill_ = split_ ? make_prefill(m_, ops_a, sts, cap, e) : make_prefill(m_, *op_[0], stream_on(0), cap, e);
@@ -2725,6 +2746,7 @@ private:
     bool vis_borrowed_ = false;
     std::vector<void*> allocs_;
     uint64_t allocated_bytes_[2] = {};
+    uint64_t host_allocated_bytes_ = 0;
     std::vector<int32_t> hist_;
     std::string dump_dir_, err_;
     int64_t whole_from_ = 0;   ///< the first position to save at or go back to, after a read that left rows short (prefillp::whole_from)
