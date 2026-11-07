@@ -301,7 +301,7 @@ private:
     // session_step.cpp
     void engram_issue(const int32_t* tokens, int n, int64_t pos, int from, int slot, bool first);
     void finish_read(ngram::PleReader::Ticket& t);
-    bool engram_rows_of(size_t k, int T, std::string& err);
+    bool engram_rows_of(size_t k, int T, std::string& err, double* row_wait_us = nullptr);
     bool engram_project_of(int il, int T, void* s, float* erow, void* q8, float* ekv);
     void prepare_row0(int32_t token, int64_t pos);
     bool take_row0(int32_t token, int64_t pos);
@@ -337,7 +337,8 @@ private:
     }
     bool step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, const std::function<void(int)>& progress,
                             const std::function<bool()>& stop, std::string& err);
-    bool step(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, std::string& err);
+    bool step(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, std::string& err,
+              double* row_wait_us = nullptr);
     void sync_rewind(int64_t pos);
     // session_batch.cpp
     bool batch_prologue(const int32_t* tokens, int T, int64_t pos, bool card0_only);
@@ -346,7 +347,7 @@ private:
     bool batch_layers_stage0(const model::BatchView& v);
     bool batch_layers_stage1(const model::BatchView& v);
     // session_step.cpp
-    bool step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out);
+    bool step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, double* row_wait_us);
 
     // ---- gpu-mode split: the current card's state stands in the members, the other card's in its CardState (the
     // hy4flash session's pattern). cs_[c] holds card c's state while another card is current; while its own card is,

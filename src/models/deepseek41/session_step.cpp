@@ -30,10 +30,10 @@ void Session::finish_read(ngram::PleReader::Ticket& t) {
 }
 
 // Layer k's Engram rows of the window's `T` rows: both reads landed, dequantized into the mapped rows.
-bool Session::engram_rows_of(size_t k, int T, std::string& err) {
+bool Session::engram_rows_of(size_t k, int T, std::string& err, double* row_wait_us) {
     const EngramInfo& en = m_.pack().engram;
     for (ngram::PleReader::Ticket& t : eread_[k]) {
-        if (t.id && !m_.engram_reader().collect(t, err)) return false;
+        if (t.id && !m_.engram_reader().collect(t, err, row_wait_us)) return false;
         t = {};
     }
     for (int r = 0; r < en.hash.n_cols() * T; ++r)
@@ -215,9 +215,10 @@ bool Session::step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, cons
     return true;
 }
 
-bool Session::step(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, std::string& err) {
+bool Session::step(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, std::string& err,
+                   double* row_wait_us) {
     err_.clear();
-    bool ok = flush_features(pos, err_) && step_impl(tokens, T, pos, want_out, next, logits_out);
+    bool ok = flush_features(pos, err_) && step_impl(tokens, T, pos, want_out, next, logits_out, row_wait_us);
     if (ok && drafter_) {
         feat_pos0_ = pos;
         feat_n_ = T;
@@ -247,7 +248,7 @@ void Session::sync_rewind(int64_t pos) {
 }
 
 // `T` rows at pos..; with T > 1 every row's pick lands in next[T] and the rows stay until a later call drops those past it.
-bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out) {
+bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, double* row_wait_us) {
     const size_t n = (size_t) g_.n_embd;
     struct EndOnFirst {   // every entry point is served from the first card: the window ends where it began
         Session& s;
@@ -306,7 +307,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     // A layer's rows are dequantized into mapped memory that its projection reads, so no copy waits behind the
     // expert copies. The projection of an Engram layer past layer 1 runs one layer ahead, behind that layer's head,
     // while its experts run; the Engram layer's head then only adds the result.
-    const auto engram_rows = [&](size_t k) { return engram_rows_of(k, T, err); };
+    const auto engram_rows = [&](size_t k) { return engram_rows_of(k, T, err, row_wait_us); };
     const auto engram_project = [&](size_t k, int il, void* s) { return engram_project_of(il, T, s, erow_d_[k], eq8_[k], ekv_[k]); };
 
     for (int il = 0; il < g_.n_layers; ++il) {

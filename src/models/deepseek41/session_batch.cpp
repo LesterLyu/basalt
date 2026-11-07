@@ -252,7 +252,7 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
             ea.n_embd = (int) n;
             for (int i = 0; i < v.n; ++i) {
                 Session* s = seg(i);
-                if (!s->engram_rows_of(k, rows(i), err)) return fail(err);
+                if (!s->engram_rows_of(k, rows(i), err, v.reqs[i].row_wait_us)) return fail(err);
                 if (!s->engram_project_of(il, rows(i), st, s->erow_d_on(k, (int) card), s->eq8_on(k, (int) card),
                                          s->ekv_on(k, (int) card)))
                     return fail("layer " + std::to_string(il) + " has no Engram tensors");

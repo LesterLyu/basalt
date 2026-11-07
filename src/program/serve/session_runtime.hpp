@@ -342,7 +342,10 @@ private:
     Flow prompt_end() override;
     bool turn_checkpoint_at_last_token() const override { return true; }
     DoneCounts done_counts() override;
-    void report_request(const DoneCounts& dc) override { report_expert_counts(dc); }
+    void report_request(const DoneCounts& dc) override {
+        report_expert_counts(dc);
+        report_row_wait(in_slot ? slot_b : 0, row_wait_us_, produced_n);
+    }
     void progress_line(const char* tag, int64_t at_pos);
 
     basalt::core::DecodeHostTiming host_timing_{};
@@ -353,6 +356,7 @@ private:
     std::vector<Block> blocks_;
     std::vector<int32_t> history_;
     uint64_t draws_ = 0;
+    double row_wait_us_ = 0;
     bool own_drafts_ = false;
     bool hybrid_drafts_ = false;   // the window's drafts are the drafter's (fill_drafts), not a lookup proposal
     std::vector<int32_t> drafts_, sbuf_;

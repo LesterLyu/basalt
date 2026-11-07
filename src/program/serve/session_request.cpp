@@ -108,6 +108,7 @@ bool SessionRequest::run_window(int T, int e0, int&) {
     }
     basalt::model::DecodeRequest d;
     d.tokens = window.data();
+    d.row_wait_us = &row_wait_us_;
     d.n_tokens = T;
     d.pos = p;
     const bool tail_only = e0 == T - 1 && T > 1 && req_logprobs < 0 && (gguard == nullptr || !gguard->on()) &&
@@ -233,6 +234,8 @@ Flow SessionRequest::set_sampling() {
 
 // a slot's prompt lookup history: the conversation, then the token its first window feeds
 void SessionRequest::slot_init(BSlot& sl) {
+    sl.row_wait_us = row_wait_us_;
+    row_wait_us_ = 0;
     if (!rt_.lookup_on()) return;
     if (!sl.sfx)
         sl.sfx = std::make_unique<basalt::spec::SuffixDrafter>(std::max(1, runtime_.o.suffix_draft), 64,

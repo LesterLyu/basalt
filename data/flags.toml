@@ -230,7 +230,7 @@ dmtp-weights.help = "the dmtp drafter's projections: nvfp4 (default) or bf16 (an
 draft-vocab.flag = {value = "FILE", type = "string", models = ["inkling2"]}
 draft-vocab.help = "the token list the DFlash 2 drafter scores (default: the model's list shipped in\ndata/draft-vocab; none = the whole vocabulary)"
 draft-vocab.doc = {type = "file or `none`", default = "the shipped `data/draft-vocab/inkling2-dflash2.txt`", text = "Inkling 2 Mini only. The token list the DFlash 2 drafter scores; `none` scores the whole vocabulary."}
-ds-gpu-single-miss.flag = {type = "switch", models = ["deepseek41"]}
+ds-gpu-single-miss.flag = {models = ["deepseek41"]}
 ds-gpu-single-miss.help = "Try the main GPU for a lone RAM expert miss (default: CPU)."
 
 draft-experts.flag = {value = "N", type = "int", default = 32, models = ["deepseek41", "ernie55"]}
