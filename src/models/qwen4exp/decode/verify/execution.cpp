@@ -143,6 +143,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     const bool tail = tail_on();   // the graph launched below runs the device-planned tail
     gs_split_ = tail && gs_mixl_ != nullptr;
     if (gs_split_ && !gs_live_ && !gs_move(true, err)) return false;
+    ms_stage_inputs += ms_since(t0);
     if (tail) {   // this window's residency, then the peer window ahead of CUDA0's
         if (!dm_begin(err, &gm)) return false;
     }
@@ -230,7 +231,9 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
                 (void) peer_released();
                 return false;
             }
-            ms_host += ms_since(tp);
+            const double elapsed = ms_since(tp);
+            ms_host += elapsed;
+            ms_stage_ple += elapsed;
         }
         ar_handoff();
     } else {
@@ -246,7 +249,9 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         std::atomic_thread_fence(std::memory_order_seq_cst);
         basalt::platform::store_fence();
         *(volatile uint32_t*) (h_flag_ + 8) = 1;
-        ms_host += ms_since(tp);
+        const double elapsed = ms_since(tp);
+        ms_host += elapsed;
+        ms_stage_ple += elapsed;
     }
     fl_.ple_early = ple_early;
     }
@@ -350,7 +355,9 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             }
             std::atomic_thread_fence(std::memory_order_seq_cst);
             basalt::platform::store_fence();
-            ms_host += ms_since(tp);
+            const double elapsed = ms_since(tp);
+            ms_host += elapsed;
+            ms_stage_ple += elapsed;
         }
         *flag = want;
         if (tail_on() && dm_->warm != nullptr && l + 1 < le_) {   // the next layer's warm-up

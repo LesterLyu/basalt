@@ -211,6 +211,7 @@ bool Engine::adapt() {
     const size_t cap = (size_t) o.adapt_swaps;
     rank_swaps(rank_input(), false, cap, cap, 0, ranked_swaps_);
     auto& swaps = ranked_swaps_;
+    if (peer.valid()) std::erase_if(swaps, [&](const Swap& s) { return peer.incoming(s.layer, s.in); });
     std::vector<int> staged_on;   // the devices whose adapt streams hold copies back (-1: CUDA0)
     const auto copy_back = [&](int32_t layer, int32_t slot, uint8_t* dst) -> bool {
         const int stn = multi_gpu ? stage_of(layer) : 0;
@@ -500,6 +501,9 @@ bool Engine::xq_advance(bool wait) {
                     const uint32_t idx = ord[k];
                     const XSwap& x = xq[idx];
                     const uint8_t* b = srcp->blob(x.layer, x.in);
+                    basalt::core::progress_at(srcp->pinned(x.layer, x.in)
+                        ? "adaptive upload: pinned host copy" : "adaptive upload: pageable host copy",
+                        (int64_t) x.layer * g.n_expert + x.in);
                     const size_t bytes = (size_t) lay2.blob_bytes(x.layer);
                     if (b == nullptr || cudaMemcpyAsync(xcache.device_slot(x.slot), b, bytes,
                                                         cudaMemcpyHostToDevice, adapt_stream) != cudaSuccess) {
