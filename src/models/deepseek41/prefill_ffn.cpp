@@ -36,6 +36,7 @@
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <map>
 #include <cstdio>
 #include <cstring>
 #include <thread>
@@ -113,6 +114,7 @@ public:
         if (blas_) cublasDestroy(blas_);
         for (cudaEvent_t e : pf_events_) cudaEventDestroy(e);
         for (const auto& o : pf_out_) cudaEventDestroy(o.first);
+        if (replacement_copied_) cudaEventDestroy(replacement_copied_);
         for (Stage& b : stage_) {
             if (b.copied) cudaEventDestroy(b.copied);
             if (b.done) cudaEventDestroy(b.done);
@@ -132,8 +134,8 @@ public:
     }
 
     void memory_usage(core::MemoryUsage& usage) const override {
-        usage.device(m_.device(), "long_prefill", allocated_bytes_);
-        usage.device(m_.device(), "mmq_buffers", ctx_.allocated_bytes());
+        usage.device(device_, "long_prefill", allocated_bytes_);
+        usage.device(device_, "mmq_buffers", ctx_.allocated_bytes());
     }
     bool init(std::string& err) {
         core::OnDevice here(device_);
@@ -206,6 +208,11 @@ public:
                  cudaEventCreateWithFlags(&h_done_[i], cudaEventDisableTiming) == cudaSuccess;
         }
         const size_t stage_cap = all_stq_ ? 1 : (size_t) kStageExperts;
+        if (m_.has_overlay())
+            ok = ok && dev(overlay_x_, kernels::native_q8_1_bytes(g_.n_embd,1)) &&
+                 dev(overlay_scratch_, kernels::gated_mlp_scratch_bytes(1,g_.n_ff_exp)) &&
+                 dev(overlay_blob_, m_.overlay_max_bytes()) &&
+                 cudaEventCreateWithFlags(&replacement_copied_, cudaEventDisableTiming) == cudaSuccess;
         for (int i = 0; i < 2; ++i) {
             Stage& b = stage_[i];
             b.host = host.stage[i];
@@ -278,7 +285,7 @@ public:
             ahead_primed_ = true;
             if (!has_stq_ && tier_ && (int64_t) T * g_.n_used >= prefillp::kAheadPairs) {
                 ahead_ = start_ahead();
-                if (ahead_) {
+                if (ahead_ && !m_.has_overlay()) {
                     const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
                     const int64_t target = std::min<int64_t>(prefillp::kAheadSlots, (int64_t) run_layers_ * G);
                     std::string ignored;
@@ -318,7 +325,7 @@ public:
             if (tier_ && (int64_t) T * K >= prefillp::kAheadPairs) ahead_ = start_ahead();
         }
         ahead_primed_ = false;
-        if (ahead_) return routed_ahead(il, T, x, ids, w, out, st, err);
+        if (ahead_ && !m_.has_overlay()) return routed_ahead(il, T, x, ids, w, out, st, err);
         if (ids_staged_layer_ == il && ids_staged_tokens_ == T) {
             cudaEventSynchronize(ids_ev_out_);
             ids_staged_layer_ = -1;
@@ -342,6 +349,13 @@ public:
             if (!by[(size_t) e].empty()) used.push_back(e);
         Share share;
         if (tier_ && !plan_share(il, T, x, by, used, share, map_h, stream, err)) return false;
+        used.erase(std::remove_if(used.begin(), used.end(), [&](int e) { return m_.replacement(il,e) != nullptr; }), used.end());
+        int64_t replacement_at = (int64_t)T*K;
+        for (int e = 0; e < g_.n_expert; ++e)
+            if (m_.replacement(il,e) && (share.handled.empty() || !share.handled[e])) replacement_at -= by[e].size();
+        for (int e = 0; e < g_.n_expert; ++e)
+            if (m_.replacement(il,e) && (share.handled.empty() || !share.handled[e]))
+                for (int pair : by[e]) map_h[pair] = (int32_t)replacement_at++;
 
         const bool zero_copy = mmq::read_past_bytes(el.gu_type, g_.n_embd) == 0 &&
                                mmq::read_past_bytes(el.d_type, g_.n_ff_exp) == 0;
@@ -365,6 +379,7 @@ public:
             cudaEventSynchronize(B.copied);                  // the pinned staging of the launch before last is free
             cudaStreamWaitEvent(copy_, B.done, 0);           // so is its device buffer
             std::vector<int> from_file;
+            std::vector<int> from_peer;
             for (int q = 0; q < nb; ++q) {
                 const int e = used[b0 + (size_t) q];
                 uint8_t* dst = B.blobs + staged_stride(el) * (size_t) q;
@@ -381,11 +396,32 @@ public:
                     cudaMemcpyAsync(dst, src.pinned, L.bytes, cudaMemcpyHostToDevice, copy_);
                     B.h_w_gu[q] = dst;
                     B.h_w_dn[q] = dst + L.down_off;
+                } else if (ahead_ && pf_on_) {
+                    // Keep the overlay path's MMQ groups unchanged; only its weight reads run ahead.
+                    const int32_t i = pf_idx_[(size_t) (il - tier_lo_)][(size_t) e];
+                    if (i < 0) { err = "deepseek41: missing prefetch entry"; return false; }
+                    const int64_t seq = pf_base_[(size_t) (il - tier_lo_)] + i;
+                    if (!release_through(seq, err) || !wait_ready(seq, err)) return false;
+                    cudaMemcpyAsync(dst, ring_ + (size_t) (seq % ring_pieces_) * slot_, L.bytes,
+                                    cudaMemcpyHostToDevice, copy_);
+                    B.h_w_gu[q] = dst;
+                    B.h_w_dn[q] = dst + L.down_off;
+                } else if (src.peer) {
+                    if (!tier_->peer_for(il - tier_lo_)->read_slot(src.peer, B.host + slot_ * (size_t) q, L.bytes,err)) return false;
+                    from_peer.push_back(q);
+                    B.h_w_gu[q] = dst;
+                    B.h_w_dn[q] = dst + L.down_off;
                 } else {
                     from_file.push_back(q);
                     B.h_w_gu[q] = dst;
                     B.h_w_dn[q] = dst + L.down_off;
                 }
+            }
+            if (!from_peer.empty()) {
+                if (!tier_->peer_for(il - tier_lo_)->read_wait(err)) return false;
+                for (int q : from_peer)
+                    cudaMemcpyAsync(B.blobs + staged_stride(el)*(size_t)q, B.host + slot_*(size_t)q, L.bytes,
+                                    cudaMemcpyHostToDevice, copy_);
             }
             if (!from_file.empty()) {
                 std::atomic<bool> read_ok{true};
@@ -473,6 +509,45 @@ public:
         if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1)   // the pinned staging is shared: the card's DMA out
             cudaStreamSynchronize(copy_);                         // of it must end before the other card stages into it
         if (!finish_share(share, stream, err)) return false;
+        if (ahead_ && pf_on_ && !release_through(pf_base_[(size_t) (il - tier_lo_) + 1], err)) return false;
+        if (m_.has_overlay()) {
+            // Stage each replacement once for all its rows, retaining the decode arithmetic and output positions.
+            for (int e = 0; e < g_.n_expert; ++e) {
+                const auto* v = m_.replacement(il,e);
+                if (!v || by[e].empty() || (!share.handled.empty() && share.handled[e])) continue;
+                const auto src = tier_->locate(il - tier_lo_, e);
+                const void* blob = src.dev;
+                if (!blob) {
+                    const uint8_t* host = src.pinned;
+                    if (src.peer) {
+                        if (replacement_copy_pending_ && cudaEventSynchronize(replacement_copied_) != cudaSuccess) {
+                            err = "deepseek41: waiting for replacement staging failed"; return false;
+                        }
+                        auto* stage = m_.prompt_host().replacement_stage;
+                        if (!tier_->peer_for(il - tier_lo_)->read_slot(src.peer, stage, v->layout.bytes,err)) return false;
+                        if (!tier_->peer_for(il - tier_lo_)->read_wait(err)) return false;
+                        host = stage;
+                    }
+                    if (!host) { err = "deepseek41: replacement has neither RAM nor GPU backing"; return false; }
+                    if (cudaMemcpyAsync(overlay_blob_,host,v->layout.bytes,cudaMemcpyHostToDevice,st) != cudaSuccess) {
+                        err = "deepseek41: cannot stage replacement prompt expert"; return false;
+                    }
+                    if (src.peer) {
+                        if (cudaEventRecord(replacement_copied_,st) != cudaSuccess) {
+                            err = "deepseek41: fencing replacement staging failed"; return false;
+                        }
+                        replacement_copy_pending_ = true;
+                    }
+                    blob = overlay_blob_;
+                }
+                for (int row : by[e]) {
+                    const int t = row / K;
+                    kernels::quantize_q8_1_rows(x+(size_t)t*g_.n_embd,1,g_.n_embd,overlay_x_,stream);
+                    kernels::gated_mlp_clamped(v->layout,g_.clamp_exp[il],blob,1,1,overlay_x_,overlay_scratch_,
+                                               rows_+(size_t)map_h[row]*g_.n_embd,stream);
+                }
+            }
+        }
         cudaMemcpyAsync(map_, map_h, (size_t) T * K * 4, cudaMemcpyHostToDevice, st);
         cudaEventRecord(h_done_[buf], st);
         weighted_sum_tokens(rows_, map_, w, T, K, g_.n_embd, out, st);
@@ -803,6 +878,9 @@ private:
     struct Share {
         std::vector<kernels::cpu::ExpertJobMulti> jobs;
         std::vector<int32_t> act_tokens, pair;   // tokens whose activations the CPU needs; each CPU row's (token, slot) pair
+        std::vector<const kernels::cpu::NativeFmt*> act_formats;
+        std::vector<uint8_t> handled;
+        std::vector<std::pair<int32_t,int32_t>> native_peer;  // (token/slot pair, replacement expert)
         int cpu_rows = 0;
         int64_t cpu_at = 0;                      // the CPU rows' first row in the layer's rows
         bool peer = false;                       // the second card took a share
@@ -810,8 +888,11 @@ private:
         prefill::PeerShare* peer_share = nullptr;
         void* peer_stream = nullptr;
         std::thread cpu_thread;
+        std::thread peer_thread;
+        std::string peer_error;
         void join() {
             if (cpu_thread.joinable()) cpu_thread.join();
+            if (peer_thread.joinable()) peer_thread.join();
         }
         ~Share() {
             join();
@@ -885,6 +966,7 @@ private:
 
     // The second card's experts of layer `il` in a long chunk start their staging before its routing.
     void prepare_peer(int il) {
+        if (m_.has_overlay()) return;
         const int tl = il - tier_lo_;   // the tier's and this card's own layer index
         prefill::PeerShare* sh = active_share(tl);
         if (!sh) return;
@@ -937,28 +1019,33 @@ private:
         if (pinned == 0 && !tier_->peer()) return true;
         if (!share_buffers(err)) return false;
         const size_t n = (size_t) g_.n_embd;
-        std::vector<uint8_t> stays((size_t) g_.n_expert, 0);
+        s.handled.assign((size_t) g_.n_expert, 0);
+        auto& stays = s.handled;
         int rows = 0;
         // the CPU's: one-row experts, then two-row ones, while the bus would still carry as many experts as it has rows.
         // When a split-mode PeerShare helper GPU is already running in parallel on its own PCIe link, skip the slower CPU
         // fallback once T >= 512 so neither GPU stalls waiting on cpu_thread.join().
         const bool skip_cpu = split_share_ != nullptr && T >= 512;
-        std::vector<int32_t> tok_row((size_t) T, -1);
+        std::map<std::pair<int,int>, int32_t> tok_row;
         for (int c = 1; !skip_cpu && c <= kCpuRows; ++c) {
             for (int e : used) {
                 const core::ExpertTier::Source src = tier_->locate(tl, e);
                 if (!src.pinned || (int) by[(size_t) e].size() != c || stays[(size_t) e]) continue;
                 if (s.cpu_rows + c > pinned - (int) s.jobs.size() - 1 || rows + c > prefillp::kShareRows) break;
                 kernels::cpu::ExpertJobMulti j;
+                const auto& format = tier_->fmt(tl,e);
+                j.fmt = &format;
                 j.blob = src.pinned;
                 j.nt = c;
                 for (int i = 0; i < c; ++i) {
                     const int32_t p = by[(size_t) e][(size_t) i], t = p / K;
-                    if (tok_row[(size_t) t] < 0) {
-                        tok_row[(size_t) t] = (int32_t) s.act_tokens.size();
+                    const auto key = std::make_pair(t,format.gu_act);
+                    auto [it, inserted] = tok_row.emplace(key,(int32_t)s.act_tokens.size());
+                    if (inserted) {
                         s.act_tokens.push_back(t);
+                        s.act_formats.push_back(&format);
                     }
-                    j.nact[i] = act_ + (size_t) tok_row[(size_t) t] * kernels::cpu::kNativeActBytes;
+                    j.nact[i] = act_ + (size_t) it->second * kernels::cpu::kNativeActBytes;
                     j.out[i] = hrows_ + (size_t) rows * n;
                     s.pair.push_back(p);
                     ++rows;
@@ -994,12 +1081,20 @@ private:
             for (int e : ram) ram_rows.push_back((int64_t) by[(size_t) e].size());
             const int take = peer_count(tl, ram_rows, main_rows, main_bytes, peer_rows);
             peer.insert(peer.end(), ram.begin(), ram.begin() + take);
-            for (int e : peer) stays[(size_t) e] = 1;
+            peer.erase(std::remove_if(peer.begin(),peer.end(),[&](int e) {
+                if (!m_.replacement(il,e)) { stays[e] = 1; return false; }
+                if (!tier_->locate(il - tier_lo_, e).peer) return true;
+                if (rows+s.native_peer.size()+by[e].size() <= (size_t)prefillp::kShareRows) {
+                    for (int pair : by[e]) s.native_peer.emplace_back(pair,e);
+                    stays[e] = 1;
+                }
+                return true;
+            }),peer.end());
         }
-        if (rows == 0 && peer.empty()) return true;
+        if (rows == 0 && peer.empty() && s.native_peer.empty()) return true;
         used.erase(std::remove_if(used.begin(), used.end(), [&](int e) { return stays[(size_t) e] != 0; }), used.end());
         int64_t at = 0;
-        for (int e : used) at += (int64_t) by[(size_t) e].size();
+        for (int e : used) if (!m_.replacement(il,e)) at += (int64_t) by[(size_t) e].size();
         if (!peer.empty()) {
             if (!start_peer(il, T, x, by, peer, at, at, map_h, stream, err)) return false;
             s.peer = true;
@@ -1009,17 +1104,38 @@ private:
         }
         s.cpu_at = at;
         for (size_t i = 0; i < s.pair.size(); ++i) map_h[(size_t) s.pair[i]] = (int32_t) (at + (int64_t) i);
-        if (rows == 0) return true;
+        for (size_t i = 0; i < s.native_peer.size(); ++i)
+            map_h[s.native_peer[i].first] = (int32_t)(at + s.pair.size() + i);
+        if (rows == 0 && s.native_peer.empty()) return true;
         if (cudaMemcpyAsync(hx_, x, (size_t) T * n * 4, cudaMemcpyDeviceToHost, ids_st_) != cudaSuccess ||
             cudaStreamSynchronize(ids_st_) != cudaSuccess) {
             err = "deepseek41: reading a short read's activations failed";
             return false;
         }
-        s.cpu_thread = std::thread([this, tl, &s] {
+        if (rows) s.cpu_thread = std::thread([this, tl, &s] {
             const kernels::cpu::NativeFmt& f = tier_->fmt(tl);
             for (size_t i = 0; i < s.act_tokens.size(); ++i)
-                kernels::cpu::native_quant_act(f, hx_ + (size_t) s.act_tokens[i] * g_.n_embd, act_ + i * kernels::cpu::kNativeActBytes);
+                kernels::cpu::native_quant_act(*s.act_formats[i], hx_ + (size_t) s.act_tokens[i] * g_.n_embd, act_ + i * kernels::cpu::kNativeActBytes);
             tier_->pool()->run_split_multi_native(f, s.jobs.data(), (int) s.jobs.size());
+        });
+        if (!s.native_peer.empty()) s.peer_thread = std::thread([this, il, &s] {
+            core::PeerExperts* peer = tier_->peer_for(il - tier_lo_);
+            float* mapped = peer->map_rows(hrows_ + s.pair.size()*g_.n_embd,s.peer_error);
+            if (!mapped) return;
+            int32_t ids[core::PeerExperts::kRowBatch];
+            const kernels::NativeExpertLayout* layouts[core::PeerExperts::kRowBatch];
+            float* input = m_.prompt_host().xb;
+            for (size_t first = 0; first < s.native_peer.size(); first += core::PeerExperts::kRowBatch) {
+                const size_t count = std::min<size_t>(core::PeerExperts::kRowBatch,s.native_peer.size()-first);
+                for (size_t i = 0; i < count; ++i) {
+                    const auto [pair,e] = s.native_peer[first+i];
+                    ids[i] = e;
+                    layouts[i] = &m_.replacement(il,e)->layout;
+                    std::copy_n(hx_ + (size_t)(pair/g_.n_used)*g_.n_embd,g_.n_embd,input+i*g_.n_embd);
+                }
+                if (!peer->launch_rows(il - tier_lo_,*layouts[0],input,ids,(int64_t)count,mapped+first*g_.n_embd,s.peer_error,layouts) ||
+                    !peer->finish(nullptr,s.peer_error)) return;
+            }
         });
         return true;
     }
@@ -1027,12 +1143,13 @@ private:
     // The rows of the CPU and the second card join the others'.
     bool finish_share(Share& s, void* stream, std::string& err) {
         s.join();
+        if (!s.peer_error.empty()) { err = s.peer_error; return false; }
         if (s.peer) {
             s.peer = false;
-            if (!active_share(s.layer)->join(stream, err)) return false;
+            if (!s.peer_share->join(stream, err)) return false;
         }
-        if (s.pair.empty()) return true;
-        const size_t rows = s.pair.size(), n = (size_t) g_.n_embd;
+        if (s.pair.empty() && s.native_peer.empty()) return true;
+        const size_t rows = s.pair.size()+s.native_peer.size(), n = (size_t) g_.n_embd;
         cudaMemcpyAsync(rows_ + (size_t) s.cpu_at * n, hrows_, rows * n * 4, cudaMemcpyHostToDevice, (cudaStream_t) stream);
         return true;
     }
@@ -1078,6 +1195,7 @@ private:
         pf_base_.assign((size_t) nl + 1, 0);
         for (int l = 0; l < nl; ++l) {
             for (int e = 0; e < g_.n_expert; ++e) {
+                if (m_.replacement(l + tier_lo_, e)) continue;
                 const core::ExpertTier::Source src = tier_->locate(l, e);
                 if (src.dev || src.pinned || src.peer) continue;
                 pf_idx_[(size_t) l][(size_t) e] = (int32_t) pf_list_[(size_t) l].size();
@@ -1090,7 +1208,7 @@ private:
         ring_ = host.ring;
         ring_pieces_ = host.ring_pieces;
         if (pf_base_.back() > 0 && ring_pieces_ < kStageExperts) return false;   // a launch's pieces must fit at once
-        if (!ahead_buffers()) return false;
+        if (!m_.has_overlay() && !ahead_buffers()) return false;
         cudaStreamSynchronize(copy_);
         for (const auto& o : pf_out_) pf_events_.push_back(o.first);
         pf_out_.clear();
@@ -1104,6 +1222,29 @@ private:
             pf_th_ = std::thread([this] { prefetch_loop(run_layers_); });
         }
         prepare_peer(tier_lo_);
+        if (m_.has_overlay())
+            basalt::log::info("basalt deepseek41", "overlay prompt: expert read-ahead, unchanged compute groups");
+        return true;
+    }
+
+    // Release skipped ring entries only after all earlier copies have finished. Sparse routing can skip
+    // farther than the ring's capacity; the reader still publishes at most one ringful at a time.
+    bool release_through(int64_t end, std::string& err) {
+        cudaEvent_t ev = nullptr;
+        if (!pf_events_.empty()) {
+            ev = pf_events_.back();
+            pf_events_.pop_back();
+        } else if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+            err = "deepseek41: cannot create a ring release event";
+            return false;
+        }
+        if (cudaEventRecord(ev, copy_) != cudaSuccess) {
+            cudaEventDestroy(ev);
+            err = "deepseek41: cannot record a ring release event";
+            return false;
+        }
+        pf_out_.emplace_back(ev, end);
+        release_done(false);
         return true;
     }
 
@@ -1405,7 +1546,7 @@ private:
                     std::unique_lock<std::mutex> lk(pf_mu_);
                     pf_cv_.wait(lk, [&] { return pf_stop_ || s0 < pf_released_ + ring_pieces_; });
                     if (pf_stop_) return;
-                    room = pf_released_ + ring_pieces_ - s0;
+                    room = prefillp::ring_read_room(s0, pf_released_, ring_pieces_);
                 }
                 const size_t i1 = std::min(list.size(), i0 + (size_t) room);
                 auto at = [&](size_t i) { return ring_ + (size_t) ((pf_base_[(size_t) l] + (int64_t) i) % ring_pieces_) * slot_; };
@@ -1515,6 +1656,9 @@ private:
     std::vector<void*> dev_, pinned_;
     uint64_t allocated_bytes_ = 0;
     void *xq1_ = nullptr, *xq2_ = nullptr, *xq_tok_ = nullptr;
+    void *overlay_x_ = nullptr, *overlay_scratch_ = nullptr, *overlay_blob_ = nullptr;
+    cudaEvent_t replacement_copied_ = nullptr;
+    bool replacement_copy_pending_ = false;
     int32_t *ident_ = nullptr, *sbnd_ = nullptr;
     float *gu_ = nullptr, *rows_ = nullptr;
     float *hx_ = nullptr, *hrows_ = nullptr;

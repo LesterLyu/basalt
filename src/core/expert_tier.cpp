@@ -95,6 +95,19 @@ ExpertTier::~ExpertTier() {
     cudaFree(zero_row_);
 }
 
+const ExpertTierSpec::Replacement* ExpertTier::replacement(int layer, int id) const {
+    if (s_.replacements.empty()) return nullptr;
+    const auto& r = s_.replacements[(size_t) layer * n_expert_ + id];
+    return r.bytes ? &r : nullptr;
+}
+
+uint64_t ExpertTier::expert_bytes(int layer, int id) const {
+    if (const auto* r = replacement(layer, id)) return r->bytes;
+    return s_.layers[(size_t) layer].blob_bytes;
+}
+
+uint64_t ExpertTier::ram_stride(int layer) const { return ram_stride_[(size_t) layer]; }
+
 bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& reads, std::string& err) {
     cudaGetDevice(&device_);
     const char* profile = std::getenv("BASALT_DS_PROFILE_PEER_EXCHANGE");
@@ -102,13 +115,18 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     n_layers_ = s_.n_layers;
     n_expert_ = s_.n_expert;
     uint64_t one_each = 0, one_each_ram = 0, max_blob = 0;   // bytes of one slot in every layer, of one RAM place in every layer
+    ram_stride_.resize((size_t) n_layers_);
     bool any_per_expert = false;
     uint64_t compact_ram_total = 0;
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& e = s_.layers[(size_t) l];
-        const uint64_t aligned = (e.blob_bytes + 255) / 256 * 256;
+        uint64_t bytes = e.blob_bytes;
+        if (!s_.replacements.empty())
+            for (int id = 0; id < n_expert_; ++id) bytes = std::max(bytes, blob_bytes_at(l, id));
+        ram_stride_[(size_t) l] = bytes;
+        const uint64_t aligned = (bytes + 255) / 256 * 256;
         one_each += aligned;
-        one_each_ram += e.blob_bytes;
+        one_each_ram += bytes;
         max_blob = std::max(max_blob, aligned);
         any_per_expert = any_per_expert || has_per_expert(l);
         compact_ram_total += layer_bytes(l);
@@ -232,6 +250,10 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         ram_slots = ram_in();
         homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
     }
+    if (homes_.file > 0 && !s_.replacements.empty()) {
+        err = s_.name + ": expert overlay requires the expert tiers to fit in RAM and VRAM";
+        return false;
+    }
     const bool use_compact_est = any_per_expert && homes_.ram > 0 && homes_.file == 0;
     const uint64_t est_ram_bytes =
         use_compact_est ? ((homes_.main + homes_.peer) > 0 ? cold_ram_bytes(homes_.main + homes_.peer) : compact_ram_total)
@@ -339,7 +361,16 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     for (const kernels::cpu::NativeFmt& f : fmt_) act_stride_ = std::max(act_stride_, f.act_bytes);
     for (const kernels::cpu::NativeFmt& f : fmt_at_) act_stride_ = std::max(act_stride_, f.act_bytes);
     act_stride_ = (act_stride_ + 63) / 64 * 64;
-    act_ = (uint8_t*) platform::alloc_aligned(act_stride_ * kMaxRows, 64);
+    std::vector<int> act_types;
+    if (!s_.replacements.empty()) {
+        const auto add = [&](int type) {
+            if (std::find(act_types.begin(), act_types.end(), type) == act_types.end()) act_types.push_back(type);
+        };
+        for (const auto& f : fmt_) add(f.gu_act);
+        for (const auto& r : s_.replacements)
+            if (r.cpu) add(r.cpu->gu_act);
+    }
+    act_ = (uint8_t*) platform::alloc_aligned(act_stride_ * kMaxRows * std::max<size_t>(act_types.size(), 1), 64);
     const kernels::cpu::PoolAffinity affinity = s_.pool_affinity_given ? s_.pool_affinity : kernels::cpu::PoolAffinity::All;
     if (s_.shared_pool)
         pool_ = s_.shared_pool;   // the second card's tier joins the first's pool: the workers run once for both cards
@@ -428,8 +459,8 @@ uint64_t ExpertTier::peer_room(size_t card) const { return peers_[card - 1]->roo
 model::PeerSpec ExpertTier::peer_spec() const {
     model::PeerSpec s;
     s.deal = model::PeerDeal::Blocks;
-    for (int l = 0; l < n_layers_; ++l) s.unit.push_back((s_.layers[(size_t) l].blob_bytes + 255) / 256 * 256);
-    s.block_most = n_expert_;
+    for (int l = 0; l < n_layers_; ++l) s.unit.push_back((ram_stride(l) + 255) / 256 * 256);
+    s.block_most = s_.diag_tier_peer >= 0 ? std::min(n_expert_, s_.diag_tier_peer) : n_expert_;
     s.reserve = (uint64_t) s_.peer_reserve_mib << 20;
     s.main_holds_all = main_homes_ >= n_expert_;
     return s;
@@ -592,6 +623,7 @@ uint64_t ExpertTier::layer_bytes(int layer) const {
 }
 
 uint64_t ExpertTier::blob_bytes_at(int layer, int e) const {
+    if (const auto* r = replacement(layer, e)) return r->bytes;
     const ExpertTierSpec::Layer& el = s_.layers[(size_t) layer];
     if (el.has_per_expert()) return el.expert_bytes[(size_t) e];
     const auto& lay = kernels::cpu::expert_layout();
@@ -617,12 +649,12 @@ uint8_t* ExpertTier::ram_ptr(int layer, int e) const {
     if (!ram_compact_.empty() && ram_compact_[(size_t) layer])
         return ram_[(size_t) layer] + (size_t) ram_compact_off_[(size_t) layer * n_expert_ + (size_t) e];
     const int32_t r = ram_idx_[(size_t) layer * n_expert_ + e];
-    return ram_[(size_t) layer] + (size_t) r * (size_t) s_.layers[(size_t) layer].blob_bytes;
+    return ram_[(size_t) layer] + (size_t) r * (size_t) ram_stride(layer);
 }
 
 bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     uint64_t max_blob = 0;
-    for (const ExpertTierSpec::Layer& e : s_.layers) max_blob = std::max<uint64_t>(max_blob, e.blob_bytes);
+    for (const uint64_t bytes : ram_stride_) max_blob = std::max(max_blob, bytes);
     cover_ = homes_.ram;
     ram_.assign((size_t) n_layers_, nullptr);
     ram_idx_.assign((size_t) n_layers_ * n_expert_, -1);
@@ -635,7 +667,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         for (size_t c = 0; c < peers_.size(); ++c) {
             std::vector<int64_t> sizes;
             for (int l = blocks_.lo[c]; l < blocks_.hi[c]; ++l)
-                for (int s = 0; s < homes_.peer; ++s) sizes.push_back((int64_t) s_.layers[(size_t) l].blob_bytes);
+                for (int s = 0; s < homes_.peer; ++s) sizes.push_back((int64_t) ram_stride(l));
             if (!peers_[c]->open_slots(sizes, err)) return false;
             // scratch slots for the misses the card fetches over its own link, in what its homes leave above its reserve
             const uint64_t keep = (uint64_t) s_.peer_reserve_mib << 20, room = peers_[c]->room();
@@ -711,14 +743,13 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         if (cover_ <= 0) continue;
         const uint64_t span = ram_compact_[(size_t) l]
                                   ? ram_compact_span_[(size_t) l]
-                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) (cover_ + 1);
+                                  : ram_stride(l) * (uint64_t) (cover_ + 1);
         ram_total += core::ram_padded(span);
     }
     const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
     for (int l = 0; l < n_layers_; ++l) {
-        const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         if (cover_ <= 0) continue;
-        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + 1);
+        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : ram_stride(l) * (uint64_t) (cover_ + 1);
         if (!ram_allocations_[(size_t) l].allocate(span, true, huge)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
@@ -728,6 +759,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     // every expert's blob: into its RAM place, and onto the card that is its home, in the start's pass (the file's
     // share is not read)
     const int experts_file = plan.file_fd(s_.fd);
+    const int replacement_file = s_.replacements.empty() ? -1 : plan.file(s_.replacement_file.path);
     int main_device = 0;
     if (cudaGetDevice(&main_device) != cudaSuccess) main_device = 0;
     for (int l = 0; l < n_layers_; ++l) {
@@ -737,6 +769,11 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             it.file = experts_file;
             it.off = blob_off_at(l, e);
             it.bytes = blob_bytes_at(l, e);
+            if (const auto* r = replacement(l, e)) {
+                it.file = replacement_file;
+                it.off = s_.replacement_file.offset + r->offset;
+                it.bytes = r->bytes;
+            }
             if (ram_idx_[idx] >= 0) {
                 it.host = ram_ptr(l, e);
                 plan.add(it);
@@ -1111,7 +1148,7 @@ void ExpertTier::seed_copies(int64_t n_each, bool base_shares) {
 const uint8_t* ExpertTier::blob_of(int layer, int e) const {
     const int32_t r = ram_idx_[(size_t) layer * n_expert_ + e];
     if (r >= 0) return ram_ptr(layer, e);
-    if (!file_.data()) return nullptr;
+    if (replacement(layer, e) || !file_.data()) return nullptr;
     return file_.data() + blob_off_at(layer, e);
 }
 
@@ -1333,6 +1370,15 @@ void ExpertTier::start_cpu(int layer, const float* x, const Lookup& lk, float* r
         return;
     }
     const kernels::cpu::NativeFmt& f = fmt_[(size_t) layer];
+    if (!s_.replacements.empty()) {
+        Use use[kMaxK]{};
+        for (int i = 0; i < lk.k; ++i) {
+            use[i].nt = 1;
+            use[i].row[0] = i;
+        }
+        start_cpu_window(layer, x, lk, use, rows, reading);
+        return;
+    }
     int n = 0;
     for (int i = 0; i < lk.k; ++i) {
         if (lk.dev[i] || lk.peer[i] || lk.dropped[i] || lk.reading[i] != reading) continue;
@@ -1373,6 +1419,38 @@ void ExpertTier::start_cpu_rows(int layer, const float* x, const Lookup& lk, con
     }
     const kernels::cpu::NativeFmt& f = fmt_[(size_t) layer];
     const size_t n_embd = (size_t) s_.n_embd;
+    if (!s_.replacements.empty()) {
+        int types[kMaxK]{};
+        bool quantized[kMaxK][kMaxRows]{};
+        int n = 0, formats = 0;
+        for (int i = 0; i < lk.k; ++i) {
+            if (lk.dev[i] || lk.peer[i] || lk.dropped[i] || lk.reading[i] != reading) continue;
+            const auto* r = replacement(layer, lk.experts[i]);
+            const auto& format = r ? *r->cpu : f;
+            int q = 0;
+            while (q < formats && types[q] != format.gu_act) ++q;
+            if (q == formats) types[formats++] = format.gu_act;
+            for (int j = start[i]; j < start[i+1]; ++j) {
+                if ((j - start[i]) % kernels::cpu::MAXT == 0) {
+                    if (n == kMaxJobs) break;
+                    cpu_jobs_[n] = {};
+                    cpu_jobs_[n].fmt = &format;
+                    cpu_jobs_[n++].blob = lk.host[i];
+                }
+                auto& job = cpu_jobs_[n-1];
+                const int t = tok[j];
+                auto* act = act_ + ((size_t) q * kMaxRows + t) * act_stride_;
+                if (!quantized[q][t]) {
+                    kernels::cpu::native_quant_act(format, x + (size_t) t * n_embd, act);
+                    quantized[q][t] = true;
+                }
+                job.nact[job.nt] = act;
+                job.out[job.nt++] = rows + (size_t) row[j] * n_embd;
+            }
+        }
+        cpu_batch_active_ = n > 0 && pool_->start_split_multi_native(f, cpu_jobs_, n);
+        return;
+    }
     bool quantized[kMaxRows] = {};
     int n = 0;
     for (int i = 0; i < lk.k; ++i) {
@@ -1538,6 +1616,7 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     uint64_t oldest = ~0ull;
     for (int64_t s = (int64_t) layer * homes_.peer; s < (int64_t) (layer + 1) * homes_.peer; ++s) {
         const uint64_t st = stamp_[base + peer_owner_[(size_t) s]];
+        if (!s_.replacements.empty() && expert_bytes(layer, e) != expert_bytes(layer, peer_owner_[(size_t) s])) continue;
         if (st != tick_ && st < oldest) {   // not in use by this very lookup
             oldest = st;
             slot = (int32_t) s;
@@ -1550,7 +1629,7 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     if (slot < 0 || oldest + core::policy::kPeerMoveAge >= on_main) return false;
     const int32_t place = spare_[(size_t) layer];
     spare_[(size_t) layer] = -1;
-    const uint64_t slot_stride = s_.layers[(size_t) layer].blob_bytes;
+    const uint64_t slot_stride = ram_stride(layer);
     const int32_t out_e = peer_owner_[(size_t) slot];
     const uint64_t in_bytes = blob_bytes_at(layer, e);
     const uint64_t out_bytes = out_e >= 0 ? blob_bytes_at(layer, out_e) : slot_stride;
@@ -1575,11 +1654,13 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     const bool home = homes_.main > 0 && slot < base_slots();
     if (home && spare_[(size_t) layer] < 0) return -1;   // compact RAM has no swap spare; homes stay pinned
     const int32_t o = owner_[(size_t) slot];
+    const bool home = homes_.main > 0 && slot < base_slots();
+    if (!s_.replacements.empty() && home && o >= 0 && expert_bytes(layer, e) != expert_bytes(layer, o)) return -1;
     if (o >= 0) res_[(size_t) layer * n_expert_ + o] = -1;
     owner_[(size_t) slot] = e;
     busy_[(size_t) slot] = 1;
     stamp_[(size_t) layer * n_expert_ + e] = tick_;
-    const uint64_t slot_stride = s_.layers[(size_t) layer].blob_bytes;
+    const uint64_t slot_stride = ram_stride(layer);
     const uint64_t home_bytes = o >= 0 ? blob_bytes_at(layer, o) : slot_stride;
     uint8_t* dst = const_cast<uint8_t*>(slot_ptr(slot));
     int32_t place = -1;
@@ -2098,7 +2179,7 @@ bool ExpertTier::open_base(int64_t per_layer, std::string& err) {
     std::vector<int64_t> slot_bytes;
     slot_bytes.reserve((size_t) nb);
     for (int32_t s : order)
-        slot_bytes.push_back((int64_t) (any_tiered ? base_cap_[(size_t) s] : s_.layers[(size_t) layer_of[(size_t) s]].blob_bytes));
+        slot_bytes.push_back((int64_t) (any_tiered ? base_cap_[(size_t) s] : ram_stride(layer_of[(size_t) s])));
     cache_.set_segment_bytes(seg ? (int64_t) s_.lend_segment : 0);
     if (!cache_.open_sized(slot_bytes, n_layers_, n_expert_, err)) {
         phys_.clear();
@@ -2449,7 +2530,7 @@ void ExpertTier::grow() {
     const int64_t n = ext_n_;
     std::vector<int64_t> slot_bytes;
     for (int l = 0; l < n_layers_; ++l)
-        for (int64_t s = 0; s < n; ++s) slot_bytes.push_back((int64_t) s_.layers[(size_t) l].blob_bytes);
+        for (int64_t s = 0; s < n; ++s) slot_bytes.push_back((int64_t) ram_stride(l));
     std::string err;
     if (!ext_.open_sized(slot_bytes, n_layers_, n_expert_, err)) {
         basalt::log::warn(s_.area.c_str(), "VRAM expert tier cannot take back its %lld slots per layer beside the prompt workspaces: %s",

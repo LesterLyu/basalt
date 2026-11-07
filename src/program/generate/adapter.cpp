@@ -426,6 +426,7 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.diag_tier_ram = o.diag_tier_ram;
         lreq.diag_tier_vram = o.diag_tier_vram;
         lreq.gpus = o.gpus;
+        lreq.diag_tier_peer = o.diag_tier_peer;
         lreq.max_context = o.max_context;
         lreq.sessions = std::max(o.batch, 1);
         lreq.vision = o.vision;
@@ -458,6 +459,8 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.drafter_device = o.drafter_device;
         lreq.profile_dir = basalt::platform::install_root() + "/data/profiles";
         lreq.draft_experts = o.draft_experts;
+        lreq.expert_overlay = o.expert_overlay;
+        lreq.prefill_chunk = o.prefill_chunk;
         lreq.gpu_single_miss = o.gpu_single_miss;
         lreq.diag_tier_frozen = o.diag_tier_frozen;
         lreq.kv = o.kv;

@@ -774,8 +774,10 @@ public:
         std::string e;
         ExpertCounts n;
         for (int c = 0; c < nc_; ++c) {
-            const core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
+            core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
             if (t == nullptr) continue;
+            core::OnDevice here(cs_[(size_t) c].dev);
+            t->settle();
             n.hits += t->hits();
             n.lookups += t->lookups();
             n.offloaded += t->offloaded();
@@ -1367,10 +1369,10 @@ private:
         // plan for its own size: the chunk this prompt needs may be smaller and still fit beside them, so the run
         // reads it without lending the VRAM expert tier
         int plan_t = beside ? prefillp::kShortChunk : tokens;   // the token count the standing plan was made for
-        prefillp::Fit fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
+        prefillp::Fit fit = prefillp::plan_chunk(d, free_b, margin, plan_t, m_.tiers().prefill_chunk);
         if (beside && !fit.chunk && tokens < plan_t) {
             plan_t = tokens;
-            fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
+            fit = prefillp::plan_chunk(d, free_b, margin, plan_t, m_.tiers().prefill_chunk);
         }
         if (!fit.chunk) {
             err = "deepseek41: " + fit.error;

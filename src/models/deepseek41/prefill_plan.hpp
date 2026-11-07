@@ -33,6 +33,13 @@ constexpr int kShortChunk = 1024;                  // ... in chunks of this many
 constexpr double kPreRouteCycles = 4.3e6;           // main card SM-cycles a token takes in a layer before its routing (measured)
 constexpr int64_t kAheadPairs = 50000;              // (token, slot) pairs from which a chunk stages its groups ahead: past a short chunk
 
+/// A sparse consumer may release entries the reader has not reached. One read batch must never wrap
+/// over itself, even when those skipped entries leave more than a ring's worth of logical room.
+inline int64_t ring_read_room(int64_t next, int64_t released, int64_t capacity) {
+    const int64_t room = released + capacity - next;
+    return room < 0 ? 0 : room < capacity ? room : capacity;
+}
+
 /// The first position that stops a read's rows short of the last layers. Each layer past `skip_layer` looks one window further
 /// back through its own window rows, and every row reaches the compressed rows of `skip_layer` anyway.
 inline int64_t far_below(int64_t stop, int n_layers, int skip_layer, int window) {
@@ -53,6 +60,7 @@ struct Dims {
     uint64_t engram_row_bytes = 0;    // one token's raw Engram rows, staged for the card to expand
     uint64_t attn_fixed_bytes = 0, attn_token_bytes = 0;   // the batched attention's workspaces
     uint64_t stq_dq_bytes = 0;        // double-buffered FP16 dequant weights + cuBLAS room for STQ/EXL3 packs (0 otherwise)
+    uint64_t replacement_blob_bytes = 0; // one replacement staged at a time, without the ahead device groups
 };
 
 /// Device bytes that grow with the chunk: streams and scratch rows, router outputs, the expert inputs, the experts' rows
@@ -77,14 +85,14 @@ inline uint64_t fixed_bytes(const Dims& d, int chunk) {
     const uint64_t q8 = (uint64_t) d.n_embd * R * 36 / 32 + (uint64_t) d.n_ff_exp * R * 36 / 32;
     // STQ/EXL3 prefill stages one expert per ring slot (not kStageExperts=32 for MMQ), freeing ~960 MiB/card.
     const uint64_t stage_exp = d.stq_dq_bytes > 0 ? 1ull : (uint64_t) kStageExperts;
-    return q8 + R * (uint64_t) d.n_ff_exp * 8 + 2 * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_fixed_bytes +
+    return d.replacement_blob_bytes + q8 + R * (uint64_t) d.n_ff_exp * 8 + 2 * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_fixed_bytes +
            d.stq_dq_bytes;
 }
 
 inline uint64_t workspace_bytes(const Dims& d, int chunk) { return fixed_bytes(d, chunk) + per_token_bytes(d) * (uint64_t) chunk; }
 
 /// Device bytes of the long chunks' staged groups of experts, ahead of their products.
-inline uint64_t ahead_bytes(const Dims& d) { return kAheadSlots * d.expert_blob_bytes * kStageExperts; }
+inline uint64_t ahead_bytes(const Dims& d) { return d.replacement_blob_bytes ? 0 : kAheadSlots * d.expert_blob_bytes * kStageExperts; }
 
 struct Fit {
     int chunk = 0;       ///< tokens per chunk; 0 when even the least does not fit

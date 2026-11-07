@@ -873,7 +873,8 @@ void ExpertPool::finish_split_multi_native() {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pend_t0_).count();
         ms_multi_gu += ms * pend_gu_share_;
         ms_multi_down += ms * (1.0 - pend_gu_share_);
-        multi_bytes += (int64_t) pend_n_ * (int64_t) nfmt_->bytes;
+        for (int i = 0; i < pend_n_; ++i)
+            multi_bytes += (int64_t) (mjobs_[i].fmt ? mjobs_[i].fmt : nfmt_)->bytes;
         mode_ = 0;
         pend_tasks_ = 0;
     }
@@ -900,7 +901,7 @@ void ExpertPool::run_split_multi_native_locked(const NativeFmt& f, ExpertJobMult
         ms_multi_gu += ms * gu_share;
         ms_multi_down += ms * (1.0 - gu_share);
     }
-    multi_bytes += (int64_t) n * (int64_t) f.bytes;
+    for (int i = 0; i < n; ++i) multi_bytes += (int64_t) (jobs[i].fmt ? jobs[i].fmt : &f)->bytes;
     mode_ = 0;
 }
 
