@@ -20,7 +20,7 @@ namespace basalt::core {
 const uint8_t* ExpertTier::blob_of(int layer, int e) const {
     const int32_t r = ram_idx_[(size_t) layer * n_expert_ + e];
     if (r >= 0) return ram_ptr(layer, e);
-    return file_.data() + blob_off_at(layer, e);
+    return file_.data() ? file_.data() + blob_off_at(layer, e) : nullptr;
 }
 
 const uint8_t* ExpertTier::slot_ptr(int32_t slot) const {
@@ -158,6 +158,10 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         } else {
             lk.dev[i] = nullptr;
             lk.host[i] = blob_of(layer, e);
+            if (!lk.host[i]) {
+                err = s_.name + ": no backing for routed expert " + std::to_string(e) + " in layer " + std::to_string(layer);
+                return false;
+            }
             lk.again[i] = s_.admit_uses > 0 ? core::policy::count_use(uses_[idx], s_.admit_uses)
                                             : core::policy::repeat_miss(last_miss_[idx], token_, core::policy::kPromoteWindow);
             ++(pinned(layer, e) && !lk.reading[i] ? ram_hits_ : file_hits_);
