@@ -14,6 +14,7 @@ int resident_plan(Context& context) {
     auto& ss = *context.ss;
     auto& stages = *context.stages;
     auto& srcp = *context.srcp;
+    auto& arena_src = *context.arena_src;
     auto& pool_store = *context.pool_store;
     auto& auto_resident_bytes = *context.auto_resident_bytes;
     auto& peer_prompt_bytes = context.peer_prompt_bytes;
@@ -105,7 +106,10 @@ int resident_plan(Context& context) {
     const int64_t kMaxAutoChunk = o.gpus.cards.size() <= 1 && experts_in_vram ? 16384
                                   : basalt::kernels::cpu::expert_layout().max_blob > (3u << 19) ? 65536 : 16384;
     int64_t auto_ceiling = std::max<int64_t>(8192, std::min<int64_t>(o.prefill_auto_max, o.max_context));
-    if (o.prefill_auto_fit && !o.resident_cpu_experts) auto_ceiling = 8192;
+    if (o.prefill_auto_fit && !o.resident_cpu_experts) {
+        const bool ram_arena = srcp == &arena_src && o.shared_expert_arena.empty();
+        auto_ceiling = ram_arena ? std::min(auto_ceiling, kMaxAutoChunk) : 8192;
+    }
     // The peer tiers' fill (gpu-mode peer, the shared driver over TierPeers): 0, or the start's exit code.  With
     // --peer-exclusive it is done before the RAM complement, which then leaves the peers' experts out, so they are read
     // from the file here and held only on the peers.
