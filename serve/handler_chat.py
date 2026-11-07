@@ -94,19 +94,30 @@ class ChatRoutes:
 
         def events():
             yield from asm.start()
+            last = time.monotonic()
             done = None
             with closing(self.svc.run(ids, thinking, tools, max_new, req, cancel, force=force,
                                       session=self._session_id(req), live=self.live,
                                       pin_session=self._pin_session(req))) as inference:
                 for kind, x in inference:
-                    if kind == "ping":
-                        yield None
-                    elif kind == "event":
-                        yield from asm.feed(x)
+                    if kind == "event":
+                        out = asm.feed(x)
+                        if out:
+                            yield from out
+                            last = time.monotonic()
+                            continue
                     elif kind == "logprobs":
                         asm.logprob(*x)
                     elif kind == "done":
                         done = x
+                        continue
+                    # Custom inputs and validated JSON can be held even while the engine emits events.
+                    # Count what reaches the client, rather than treating buffered pieces as output.
+                    if time.monotonic() - last >= 15:
+                        yield asm.in_progress()
+                        last = time.monotonic()
+                    elif kind == "ping":
+                        yield None
             if done is not None and done["finish"] != "cancel" and not cancel.is_set():
                 yield from asm.finish(done)
 
@@ -146,7 +157,6 @@ class ChatRoutes:
                 if not cancel.is_set():
                     raise
                 return
-        last = time.monotonic()
 
         def send(e):
             self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
@@ -156,15 +166,9 @@ class ChatRoutes:
             self._sse()
             for e in items:
                 if e is None:
-                    # clients' idle timers count events, not SSE comments: send in_progress every 15 s
-                    if time.monotonic() - last >= 15:
-                        send(asm.in_progress())
-                        last = time.monotonic()
-                    else:
-                        self.wfile.write(b": keep-alive\n\n")
+                    self.wfile.write(b": keep-alive\n\n")
                 else:
                     send(e)
-                    last = time.monotonic()
                 self.wfile.flush()
         except OSError:
             cancel.set()                                 # client left: stop the engine
