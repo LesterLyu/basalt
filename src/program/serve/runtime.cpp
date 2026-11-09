@@ -1,6 +1,7 @@
 // src/program/serve/runtime.cpp - lifecycle of the persistent engine.
 #include "state.hpp"
 #include "prompt_parts.hpp"
+#include "basalt/kernels/sampler.hpp"
 
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/trace_recorder.hpp"
@@ -600,6 +601,8 @@ void Runtime::report_memory(bool force) {
     memory_at = now;
     basalt::core::MemoryUsage usage;
     memory_usage(usage);
+    for (auto& [device, parts] : usage.gpus)
+        if (const uint64_t bytes = kernels::sampler_cache_bytes(device)) parts["sampler"] += bytes;
     usage.host["checkpoints"] += conversations ? conversations->bytes() : 0;
     for (const auto& c : checks) usage.host["checkpoints"] += c.bytes();
     for (const auto& b : bs)

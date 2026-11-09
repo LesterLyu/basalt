@@ -129,6 +129,8 @@ void sample_rows_sorted(const float* logits, int n_rows, int n_vocab, const int*
 bool sampler_wide_reserve(int n_vocab, void* stream);
 // The device bytes sampler_wide_reserve takes for `n_vocab` entries (a plan counts them); 0 when the sort cannot size itself.
 size_t sampler_wide_bytes(int n_vocab);
+// All owned cache buffers, including retired ranges still referenced by captured graphs.
+uint64_t sampler_cache_bytes(int device);
 
 // The greedy pick (no penalties) on a thread-block cluster of 8 CTAs per row (needs thread-block clusters): the same token as
 // sample_tokens' one-block argmax.  False (nothing launched) where it

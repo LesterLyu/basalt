@@ -1,6 +1,7 @@
 // src/models/deepseek41/model.cpp - loads a DeepSeek-V4.1 pack onto the GPU.
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
+#include "basalt/core/memory_audit.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
@@ -252,6 +253,7 @@ void DsModel::recycle_expert_ram(std::unique_ptr<ExpertRam> ram) const {
 }
 
 bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
+    core::MemoryAuditScope weight_audit("model-weights");
     // dense tensors to the device; the token embedding and the Engram table stay in the file
     uint64_t total = 0;
     const int dense_file = plan.file_fd(embd_fd_);
@@ -275,6 +277,7 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
             err = "out of device memory loading " + name;
             return false;
         }
+        weight_audit.requested(d.bytes);
         core::LoadItem it;
         it.file = dense_file;
         it.off = t.offset;
@@ -301,6 +304,7 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
             cudaGetLastError();
         }
     }
+    weight_audit.finish();
     basalt::log::info("basalt deepseek41", "%zu dense tensors, %.2f GiB on the GPU", dev_.size(),
                  (double) total / (1024.0 * 1024.0 * 1024.0));
 
