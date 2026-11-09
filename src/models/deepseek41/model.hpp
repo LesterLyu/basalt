@@ -10,6 +10,7 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/split_hooks.hpp"
+#include "basalt/core/device.hpp"
 #include "basalt/ngram/ple_reader.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
@@ -82,7 +83,9 @@ public:
 
     void memory_usage(core::MemoryUsage& usage) const override {
         if (!usage.claim(this)) return;
-        for (const auto& [name, t] : dev_) if (t.ptr) usage.device(device_, "weights", t.bytes);
+        if (engram_) usage.host["engram_reader"] += engram_->allocated_bytes();
+        for (int c = 0; c < cards(); ++c)
+            if (dense_[c]) usage.device(card_device(c), "weights", dense_[c]->capacity());
     }
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }
@@ -191,6 +194,7 @@ private:
     Pack pack_;
     model::ModelDesc desc_;
     std::map<std::string, DevTensor> dev_;
+    std::unique_ptr<core::DeviceArena> dense_[2];
     std::string diag_dump_, path_;
     int diag_tier_ram_ = -1, diag_tier_vram_ = -1;
     model::GpuCards gpus_;                    ///< the cards the load received
