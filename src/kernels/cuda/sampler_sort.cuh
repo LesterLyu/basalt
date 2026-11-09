@@ -401,6 +401,13 @@ bool stream_capturing(void* stream) {
 // smaller than its live one, so a slot holds twice the cap at most.  nullptr
 // when the memory cannot be had, and the caller falls back to the one-block kernel; a failed grow is remembered, so
 // later calls of that size do not retry cudaMalloc each time.
+std::mutex sampler_memory_mutex;
+std::map<int, uint64_t> sampler_memory;
+void note_sampler_allocation(int device, uint64_t bytes) {
+    std::lock_guard<std::mutex> lock(sampler_memory_mutex);
+    sampler_memory[device] += bytes;
+}
+
 int2* split_scratch(void* stream, size_t entries, unsigned** done) {
     struct Slot {
         int device;
@@ -436,6 +443,7 @@ int2* split_scratch(void* stream, size_t entries, unsigned** done) {
             return nullptr;
         }
         slot->done = d;
+        note_sampler_allocation(device, kSplitMaxRows * sizeof(unsigned));
     }
     *done = slot->done;
     if (slot->entries >= entries) return slot->ptr;
@@ -453,6 +461,7 @@ int2* split_scratch(void* stream, size_t entries, unsigned** done) {
             return nullptr;
         }
     }
+    note_sampler_allocation(device, want * sizeof(int2));
     if (slot->ptr != nullptr) retired.push_back(slot->ptr);
     slot->ptr = ptr;
     slot->entries = want;

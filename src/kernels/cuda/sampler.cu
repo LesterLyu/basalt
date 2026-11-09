@@ -42,6 +42,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <map>
 #include <vector>
 #include "basalt/log.hpp"
 
@@ -62,6 +63,12 @@ namespace basalt::kernels {
 size_t sampler_wide_bytes(int n_vocab) {
     size_t temp = 0;
     return n_vocab > 0 ? wide_set_bytes(n_vocab, temp) : 0;
+}
+
+uint64_t sampler_cache_bytes(int device) {
+    std::lock_guard<std::mutex> lock(sampler_memory_mutex);
+    const auto it = sampler_memory.find(device);
+    return it == sampler_memory.end() ? 0 : it->second;
 }
 
 bool sampler_wide_reserve(int n_vocab, void* stream) {

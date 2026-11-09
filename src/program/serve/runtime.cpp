@@ -1,6 +1,7 @@
 // src/program/serve/runtime.cpp - lifecycle of the persistent engine.
 #include "state.hpp"
 #include "prompt_parts.hpp"
+#include "basalt/kernels/sampler.hpp"
 
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/trace_recorder.hpp"
@@ -605,6 +606,8 @@ void Runtime::report_memory(bool force) {
     memory_at = now;
     basalt::core::MemoryUsage usage;
     memory_usage(usage);
+    for (auto& [device, parts] : usage.gpus)
+        if (const uint64_t bytes = kernels::sampler_cache_bytes(device)) parts["sampler"] += bytes;
     usage.host["checkpoints"] += conversations ? conversations->bytes() : 0;
     for (const auto& c : checks) usage.host["checkpoints"] += c.bytes();
     for (const auto& b : bs)
@@ -617,7 +620,7 @@ int Runtime::run_requests() {
     for (;;) {
         report_memory();
         const Flow flow = dispatch();
-        if (flow != Flow::error) report_memory(!batch_on() && !windows_in_flight());
+        if (flow != Flow::error) report_memory(!batch_on());
         if (flow == Flow::error) {
             if (basalt::core::gpu_left_running().load()) {   // the teardown would wait for the stuck window forever
                 basalt::log::error("basalt serve", "the GPU did not finish a released window: ending without the CUDA teardown");

@@ -70,6 +70,9 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
         return false;
     }
     bytes_ = pinned_ + kernels::cpu::kNativeActBytes * (size_t) share_rows;
+    expert_staging_bytes_ = (uint64_t)2 * prefillp::kStageExperts * slot;
+    activation_bytes_ = (uint64_t)share_rows * n * 4 + (uint64_t)prefillp::kShareRows * n * 4 +
+                        kernels::cpu::kNativeActBytes * (uint64_t)share_rows;
     // pages written once now, so the free memory the tier reads already lacks them
     auto take = [&](auto& v, size_t count) {
         v.assign(count, 0);
@@ -85,6 +88,7 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
             err = "deepseek41: out of host memory for the Engram staging pieces";
             return false;
         }
+        engram_rows_bytes = rows_bytes;
         bytes_ += rows_bytes;
         engram_layer = (size_t) prefillp::kMaxChunk * cols * en.row_bytes;
         for (std::vector<uint8_t>& r : engram_raw) take(r, engram_layer * en.layers.size());
@@ -116,6 +120,18 @@ bool PromptHost::set_ring(int pieces, std::string& err) {
 
 PromptHost::Image* PromptHost::take_image() {
     return images_taken_ < (int) images_.size() ? &images_[(size_t) images_taken_++] : nullptr;
+}
+
+void PromptHost::memory_usage(core::MemoryUsage& usage) const {
+    if (!usage.claim(this)) return;
+    usage.host["expert_prefetch"] += (uint64_t)ring_pieces * slot;
+    usage.host["expert_staging"] += expert_staging_bytes_;
+    usage.host["prefill_activations"] += activation_bytes_;
+    usage.host["embedding_workspace"] += embed.capacity() * sizeof(float);
+    usage.host["engram_workspace"] += engram_rows_bytes;
+    for (const auto& raw : engram_raw) usage.host["engram_workspace"] += raw.capacity();
+    for (const auto& image : images_)
+        usage.host["vision_workspace"] += image.picture.rgb.capacity() + image.patches.capacity() * sizeof(float);
 }
 
 }  // namespace basalt::models::deepseek41

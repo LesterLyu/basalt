@@ -489,6 +489,11 @@ target_link_libraries(s2_gemv_q8_parity PRIVATE model_qwen4exp_kernels ${_gpu_ru
 basalt_gpu_test(NAME s2_gemv_q8_parity COMMAND s2_gemv_q8_parity --selftest)
 endif()
 
+add_executable(sampler_memory_test tests/kernels/sampler_memory_test.cpp)
+target_link_libraries(sampler_memory_test PRIVATE kernels core ${_gpu_runtime_target})
+basalt_embed_manifest(sampler_memory_test)
+basalt_gpu_test(NAME sampler_memory_test COMMAND sampler_memory_test)
+set_tests_properties(sampler_memory_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 add_executable(sampler_parity
     tests/kernels/sampler_parity.cpp
     tests/kernels/sampler_parity_ref.cpp
