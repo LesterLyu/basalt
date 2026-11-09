@@ -35,6 +35,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <sstream>
 
 namespace basalt::models::deepseek41 {
@@ -128,11 +129,7 @@ DsModel::~DsModel() {
     }
     tier_profile_.report();
     overlay_.clear();
-    for (auto& [name, t] : dev_) {
-        if (!t.ptr) continue;
-        core::OnDevice here(t.device);
-        cudaFree(t.ptr);
-    }
+    for (auto& arena : dense_) arena.reset();
     if (embd_fd_ >= 0) platform::close_fd(embd_fd_);
     if (experts_fd_ >= 0) platform::close_fd(experts_fd_);
 }
@@ -257,6 +254,31 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
     // dense tensors to the device; the token embedding and the Engram table stay in the file
     uint64_t total = 0;
     const int dense_file = plan.file_fd(embd_fd_);
+    uint64_t arena_bytes[2] = {};
+    for (const auto& [name, t] : pack_.tensors) {
+        if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") continue;
+        const bool wide_gate = t.type == 30 && name.find("ffn_gate_inp.weight") != std::string::npos;
+        const uint64_t limit = std::numeric_limits<uint64_t>::max();
+        if (wide_gate && t.bytes > limit / 2) { err = "dense tensor size overflow: " + name; return false; }
+        const uint64_t bytes = wide_gate ? t.bytes * 2 : t.bytes;
+        const int tl = tensor_layer(name);
+        uint64_t& arena = arena_bytes[tl >= 0 ? card_of(tl) : head_card()];
+        const uint64_t padding = (256 - arena % 256) % 256;
+        if (padding > limit - arena || bytes > limit - arena - padding) {
+            err = "dense arena size overflow: " + name;
+            return false;
+        }
+        arena += padding + bytes;
+    }
+    try {
+        // One owner, with aligned views for every tensor; no per-tensor allocation slack.
+        for (int card = 0; card < cards(); ++card)
+            if (arena_bytes[card]) dense_[card] = std::make_unique<core::DeviceArena>(arena_bytes[card], card_device(card));
+    } catch (const core::CudaError& e) {
+        err = std::string("cannot allocate dense weights: ") + e.what();
+        return false;
+    }
+    weight_audit.requested(arena_bytes[0] + arena_bytes[1]);
     for (const auto& [name, t] : pack_.tensors) {
         if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") continue;
         DevTensor d;
@@ -271,13 +293,15 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         }
         // the card of a split runs the tensor's layer (the global tensors and the head ride with the head card)
         const int tl = tensor_layer(name);
-        d.device = card_device(tl >= 0 ? card_of(tl) : head_card());
+        const int card = tl >= 0 ? card_of(tl) : head_card();
+        d.device = card_device(card);
         core::OnDevice here(d.device);
-        if (cudaMalloc(&d.ptr, d.bytes) != cudaSuccess) {
-            err = "out of device memory loading " + name;
+        try {
+            d.ptr = dense_[card]->alloc(d.bytes);
+        } catch (const core::CudaError& e) {
+            err = "cannot place dense tensor " + name + ": " + e.what();
             return false;
         }
-        weight_audit.requested(d.bytes);
         core::LoadItem it;
         it.file = dense_file;
         it.off = t.offset;

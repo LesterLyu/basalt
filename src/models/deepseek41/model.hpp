@@ -13,6 +13,7 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/split_hooks.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/core/device.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/ngram/ple_reader.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
@@ -125,7 +126,8 @@ public:
         }
         usage.host["expert_swap_workspace"] += swap_pool_bytes_;
         if (engram_) usage.host["engram_reader"] += engram_->allocated_bytes();
-        for (const auto& [name, t] : dev_) if (t.ptr) usage.device(device_, "weights", t.bytes);
+        for (int c = 0; c < cards(); ++c)
+            if (dense_[c]) usage.device(card_device(c), "weights", dense_[c]->capacity());
     }
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }
@@ -245,6 +247,7 @@ private:
     std::map<std::string, DevTensor> dev_;
     void* head_vproxy_ = nullptr;             ///< Q6_K output head's 2-bit proxy on head_card() (q6k_vhead)
     int head_vproxy_dev_ = 0;
+    std::unique_ptr<core::DeviceArena> dense_[2];
     std::string diag_dump_, path_;
     int diag_tier_ram_ = -1, diag_tier_vram_ = -1;
     model::GpuCards gpus_;                    ///< the cards the load received
