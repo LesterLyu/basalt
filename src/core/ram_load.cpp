@@ -365,7 +365,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge) {
             // Skip host VMM upfront when the span exceeds the current adapter's non-local budget,
             // falling straight through to ordinary memory and bounded registration.
             if (!query_host_pin_budget(budget, why, /*current_only=*/true) || bytes <= budget)
-                data_ = vmm::alloc_host(bytes, capacity_);
+                data_ = vmm::alloc_host(bytes, capacity_, vmm::HostBacking::Bounded);
         }
         allocation_pinned_ = data_ != nullptr;
     }
@@ -379,7 +379,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge) {
 }
 
 void RamAllocation::reset() {
-    if (allocation_pinned_) vmm::free_host(data_, capacity_);
+    if (allocation_pinned_) vmm::free_host(data_, capacity_, vmm::HostBacking::Bounded);
     else platform::free_aligned(data_);
     data_ = nullptr;
     bytes_ = capacity_ = 0;
