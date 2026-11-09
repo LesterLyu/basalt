@@ -233,6 +233,7 @@ Flow SessionRequest::read_to(int64_t to) {
             const Block& b = blocks_[next_block_++];
             r = rt_.session().prefill_embeddings(b.rows->data(), b.n_rows, at, b.grid);
             at += b.n_rows;
+            if (r.ok()) progress_line("PP", at);
         } else {
             const int64_t text_end = next_block_ < blocks_.size() ? std::min(to, blocks_[next_block_].at) : to;
             // a batch admission of a model that reads beside the windows reads one chunk of the canonical grid at a time (it
@@ -296,7 +297,8 @@ Flow SessionRequest::read_to(int64_t to) {
                 at = base + give_way.tokens;
                 return park_prompt(give_way.chunk_rows);
             }
-            if (beside && r.ok()) progress_line("PP", end);
+            if (beside && r.ok() && !runtime_.halted()) progress_line("PP", end);
+            if (runtime_.halted() && r.ok()) at = std::clamp(runtime_.pp_reached, base, end);
             if (!runtime_.halted()) {
                 at = end;
                 resumed_chunk = 0;
@@ -438,6 +440,11 @@ bool SessionRequest::yield_admission() {
 }
 
 Flow SessionRequest::complete_begin() {
+    if (cancelled && at > read_from && runtime_.o.prompt_cache > 0) {
+        runtime_.live.assign(ids32.begin(), ids32.begin() + at);
+        runtime_.live_imgs = runtime_.imgs_below(runtime_.req_imgs, at);
+        runtime_.live_ok = true;
+    }
     if (!basalt::core::diagnostics().decode_timing || windows == 0) return Flow::proceed;
     using Host = basalt::core::DecodeHostTiming;
     const double w = (double) windows;

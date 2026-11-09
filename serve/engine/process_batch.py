@@ -89,6 +89,7 @@ class EngineBatch:
         holding, born = True, self.gen                  # born: engine generation holding the control lines
         slot, slot_gen, gen0, reserved, reserved_gen = None, None, None, None, None
         solo_slot, run0, run_size, ctl_epoch = None, 0, 0, 0
+        admit0 = 0
         phase = "none"            # solo -> admit -> slot; "none" once the engine is done with it
         stop_sent = False
         place = self.admission.arrive()   # this request's place in the line for KV room
@@ -278,6 +279,7 @@ class EngineBatch:
                             more = " more=1" if self.waiting > 0 else ""   # before its next round (BGEN more=1)
                         head = (f"BGENI {slot} {left}{gen_keys()}{more} {embeddings}" if embeddings
                                 else f"BGEN {slot} {left}{gen_keys()}{more}")
+                        admit0 = len(out)
                         self._send(f"{head} {ref()}")
                         self._hold(slot, 0)                     # admission overwrites the slot
                         phase = "admit"
@@ -330,6 +332,9 @@ class EngineBatch:
                             continue
                         self._note_first_reused(first, last0)
                         cont = bool(self._ctl_result and self._ctl_result[1])
+                        if not cont and cancel.is_set() and self.last is not last0 and self.gen == slot_gen:
+                            self._solo_kept(slot, size(), out[admit0:] + pending)
+                            note(slot)
                         phase = "slot" if cont else "none"
                         while pending:
                             t = pending.pop(0)
@@ -440,6 +445,9 @@ class EngineBatch:
                     if line and line.startswith("BADM ") and line.split()[2:3] in (["1"], ["2"]):
                         phase = "slot"
                 if drained and phase != "slot":
+                    if phase == "admit" and slot is not None and self.gen == slot_gen and self.last is not last0:
+                        self._solo_kept(slot, size(), out[admit0:])
+                        note(slot)
                     self._carry_run(carry, first, last0, True)     # a request that ran in earlier runs too
             except EngineDied:
                 pass

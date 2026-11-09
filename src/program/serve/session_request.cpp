@@ -294,6 +294,7 @@ SessionRequest::DoneCounts SessionRequest::done_counts() {
 }
 
 void SessionRequest::progress_line(const char* tag, int64_t at_pos) {
+    if (std::strcmp(tag, "PP") == 0) runtime_.pp_reached = std::max(runtime_.pp_reached, at_pos);
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
     basalt::protocol::emit("%s %lld %lld %.0f %.1f\n", tag, (long long) at_pos, (long long) n, ms,
                            ms > 0.0 ? 1000.0 * (double) (at_pos - resume) / ms : 0.0);

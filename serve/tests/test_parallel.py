@@ -19,6 +19,35 @@ from serve.handler import serve
 from serve.service import Service
 from serve.util.text import ByteTokenizer
 
+
+class CancelledPromptBookkeeping(unittest.TestCase):
+    def test_solo_prefill_keeps_only_completed_rows_for_slot_selection(self):
+        engine = PickSlot().engine(2)
+        engine.slot_epoch = [0, 0]
+        engine.last = {"finish": "cancel", "reused": 4, "prompt_read": 8}
+        engine._solo_kept(1, 30, [], cancelled=True)
+        self.assertEqual(engine.slot_held[1], 12)
+        self.assertEqual(engine.pick_slot([0, 12], 31), 1)
+        self.assertEqual(engine.pick_slot([0, 0], 30), 0)
+
+    def test_solo_cancel_does_not_invent_unreported_progress(self):
+        engine = PickSlot().engine(1)
+        engine.slot_epoch = [0]
+        engine.last = {"finish": "cancel", "reused": 4}
+        engine._solo_kept(0, 20, [], cancelled=True)
+        self.assertEqual(engine.slot_held[0], 4)
+        engine.last = {"finish": "cancel", "reused": 0, "prompt_read": 0}
+        engine._solo_kept(0, 20, [], cancelled=True)
+        self.assertEqual(engine.slot_held[0], 0)
+
+    def test_solo_decode_keeps_every_fed_token_except_the_last(self):
+        engine = PickSlot().engine(1)
+        engine.slot_epoch = [0]
+        engine.last = {"finish": "cancel", "reused": 4, "prompt_read": 8}
+        engine._solo_kept(0, 3, [4, 5, 6])
+        self.assertEqual(engine.slot_held[0], 5)
+
+
 # The fake engine: one token every STEP seconds per active slot (a "window" serves every active slot at once);
 # GEN (solo) streams T lines; BGEN reads the prompt (one T line, DONE), answers BADM and continues in the slot.
 # A window gives a slot up to MULTI tokens in ONE line, `BT <slot> <id> [<id> ..]`.
@@ -390,7 +419,7 @@ class PickSlot(unittest.TestCase):
         self.hold(e, [[1, 2, 3], []])
         e.claim_slot(0, "main")
         self.assertEqual(self.pick(e, [1, 2, 3, 4], "review"), 1)
-        e.claim_slot(0, None)
+        del e.slot_owner[0]
         self.assertEqual(self.pick(e, [1, 2, 3, 4]), 0)        # an unowned prefix remains reusable
 
 

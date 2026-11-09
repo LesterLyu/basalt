@@ -255,7 +255,10 @@ class EngineSlots:
         the last) there."""
         if slot is None:
             return
-        self._hold(slot, run_size + len(gen) - 1 if gen else 0, cancelled=cancelled)
+        kept = run_size + len(gen) - 1 if gen else 0
+        if not gen and self.last and self.last.get("finish") == "cancel":
+            kept = min(run_size, (self.last.get("reused") or 0) + (self.last.get("prompt_read") or 0))
+        self._hold(slot, kept, cancelled=cancelled)
         self.slot_used[slot] = time.time()
 
     def _hold_prompt(self, ids, embeddings):

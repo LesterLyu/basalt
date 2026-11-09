@@ -199,6 +199,7 @@ bool SessionRuntime::write_streamed(const std::vector<int32_t>& ids, const std::
 bool SessionRuntime::park_current(size_t held, int64_t kept) {
     ckd_finish();   // a turn checkpoint's state may still be on its way to the host
     if (!live_ok || live.empty()) return true;
+    if (!session().can_continue_prefill((int64_t) live.size())) return true;
     if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) return true;
     if (basalt::core::conversation_keeps_latest_turn(checks, kept)) return true;
     const bool ram_on = conversations->enabled();

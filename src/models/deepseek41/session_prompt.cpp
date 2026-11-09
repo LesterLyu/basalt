@@ -95,6 +95,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             return {model::Status::Error, err};
         }
     }
+    if (r.progress) r.progress(r.n_tokens);
     return {};
 }
 

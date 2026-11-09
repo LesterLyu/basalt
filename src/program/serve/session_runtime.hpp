@@ -320,6 +320,7 @@ public:
 private:
     Flow prepare_image() override;
     Flow admit_room() override;
+    bool live_resume_allowed() const override { return rt_.session().can_continue_prefill(n - 1); }
     Flow decode() override;
     Flow complete_begin() override;
     Flow make_room() override;

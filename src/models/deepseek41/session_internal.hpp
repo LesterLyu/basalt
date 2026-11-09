@@ -230,6 +230,9 @@ public:
     // second cards' shares with the windows, so every chunk reads on the serving thread and the windows run between chunks.
     // While no other slot is decoding, keep the wider kHomeChunk grid (8192) so solo reads on slots >= 1 do not stream
     // RAM experts twice as often while still honouring BYIELD boundaries.
+    bool can_continue_prefill(int64_t stop) const override {
+        return prefillp::may_continue_to(stop, (int64_t) hist_.size(), whole_from_, kWindow);
+    }
     int prefill_window_rows() const override { return prefillp::kGridChunk; }
     int prefill_alone_rows() const override { return prefillp::kHomeChunk; }
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
