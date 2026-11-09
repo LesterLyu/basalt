@@ -1408,6 +1408,10 @@ class Service:
         if segmented is not None:
             return segmented(messages, tools=tools, **self.template_args(kwargs))
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
+        if "_prompt_tools" in kwargs:
+            _, header_tools, header_changed = mark_think_literals([], kwargs["_prompt_tools"], self.literals)
+            kwargs = dict(kwargs, _prompt_tools=header_tools)
+            changed = changed or header_changed
         prompt = self.render_prompt(marked, marked_tools, kwargs)
         if not changed:
             return prompt, [], []
