@@ -283,6 +283,7 @@ public:
             }
         const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, disk_floor);
         const auto spill = [&](const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec) {
+            if (!session().can_continue_prefill((int64_t) ids.size())) return;
             if (at_exit) disk.flush();   // one image in RAM at a time
             const int64_t positions = (int64_t) ids.size();
             const uint64_t snapshot = session().running_bytes() + session().cells_bytes(positions);
@@ -726,6 +727,7 @@ public:
     bool park_current(size_t held, int64_t kept) override {
         ckd_finish();   // a turn checkpoint's state may still be on its way to the host
         if (!live_ok || live.empty()) return true;
+        if (!session().can_continue_prefill((int64_t) live.size())) return true;
         if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) return true;
         if (basalt::core::conversation_keeps_latest_turn(checks, kept)) return true;
         const bool ram_on = conversations->enabled();
@@ -1627,6 +1629,7 @@ public:
 private:
     Flow prepare_image() override;
     Flow admit_room() override;
+    bool live_resume_allowed() const override { return rt_.session().can_continue_prefill(n - 1); }
     Flow decode() override {
         using Host = basalt::core::DecodeHostTiming;
         const Host::Scope scope(basalt::core::diagnostics().decode_timing ? &host_timing_ : nullptr);
@@ -1737,6 +1740,7 @@ private:
     }
 
     void progress_line(const char* tag, int64_t at_pos) {
+        if (std::strcmp(tag, "PP") == 0) runtime_.pp_reached = std::max(runtime_.pp_reached, at_pos);
         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
         basalt::protocol::emit("%s %lld %lld %.0f %.1f\n", tag, (long long) at_pos, (long long) n, ms,
                                ms > 0.0 ? 1000.0 * (double) (at_pos - resume) / ms : 0.0);
@@ -2178,6 +2182,7 @@ Flow SessionRequest::read_to(int64_t to) {
             const Block& b = blocks_[next_block_++];
             r = rt_.session().prefill_embeddings(b.rows->data(), b.n_rows, at, b.grid);
             at += b.n_rows;
+            if (r.ok()) progress_line("PP", at);
         } else {
             const int64_t text_end = next_block_ < blocks_.size() ? std::min(to, blocks_[next_block_].at) : to;
             // a batch admission of a model that reads beside the windows reads one chunk of the canonical grid at a time (it
@@ -2241,7 +2246,8 @@ Flow SessionRequest::read_to(int64_t to) {
                 at = base + give_way.tokens;
                 return park_prompt(give_way.chunk_rows);
             }
-            if (beside && r.ok()) progress_line("PP", end);
+            if (beside && r.ok() && !runtime_.halted()) progress_line("PP", end);
+            if (runtime_.halted() && r.ok()) at = std::clamp(runtime_.pp_reached, base, end);
             if (!runtime_.halted()) {
                 at = end;
                 resumed_chunk = 0;
@@ -2383,6 +2389,11 @@ bool SessionRequest::yield_admission() {
 }
 
 Flow SessionRequest::complete_begin() {
+    if (cancelled && at > read_from && runtime_.o.prompt_cache > 0) {
+        runtime_.live.assign(ids32.begin(), ids32.begin() + at);
+        runtime_.live_imgs = runtime_.imgs_below(runtime_.req_imgs, at);
+        runtime_.live_ok = true;
+    }
     if (!basalt::core::diagnostics().decode_timing || windows == 0) return Flow::proceed;
     using Host = basalt::core::DecodeHostTiming;
     const double w = (double) windows;

@@ -671,6 +671,7 @@ public:
                 return {model::Status::Error, err};
             }
         }
+        if (r.progress) r.progress(r.n_tokens);
         return {};
     }
 
@@ -686,6 +687,10 @@ public:
         for (int c = 0; c < nc_; ++c)
             if (op_[(size_t) c]) n += op_[(size_t) c]->turn_bytes();
         return n;
+    }
+
+    bool can_continue_prefill(int64_t stop) const override {
+        return prefillp::may_continue_to(stop, (int64_t) hist_.size(), whole_from_, kWindow);
     }
 
     model::Result running_state(int64_t pos, bool save, core::RunningState& s) override {

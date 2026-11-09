@@ -50,8 +50,7 @@ Flow Request::complete() {
     decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
     if (const Flow flow = complete_begin(); flow != Flow::proceed) return flow;
     if (!cancelled) {
-        // a prompt stopped halfway leaves the session somewhere between two chunks: nothing to continue from
-        // (the checkpoints taken while reading it are still good)
+        // Completed decode rows replace the prompt. A cancelled read keeps only the model's committed prefix.
         runtime_.live.swap(consumed);
         runtime_.live_imgs = runtime_.imgs_below(runtime_.req_imgs, (int64_t) runtime_.live.size());
         runtime_.live_ok = runtime_.o.prompt_cache > 0;
@@ -60,7 +59,8 @@ Flow Request::complete() {
     // A stopped read still owns the cells before its completed checkpoints. Rewind its running state before its
     // slot keeps them, rather than holding those checkpoints with an invalid live conversation (which no park moves out).
     if (cancelled && yielded_at < 0 && runtime_.o.prompt_cache > 0) {
-        if (const ConvCheckpoint* c = stopped_prompt_checkpoint(runtime_.checks)) {
+        const ConvCheckpoint* c = stopped_prompt_checkpoint(runtime_.checks);
+        if (c && (!runtime_.live_ok || c->ids.size() > runtime_.live.size())) {
             if (!checkpoint_mount(*c)) {
                 basalt::log::warn("basalt serve", "restoring a stopped prompt checkpoint failed (%s); the slot's prefix is dropped",
                                   runtime_.err.c_str());
