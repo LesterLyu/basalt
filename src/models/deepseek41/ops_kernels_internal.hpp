@@ -204,6 +204,7 @@ public:
     bool shared_expert_window(int il, int T, const float* x, float* out, void* stream, std::string& err) override {
         return shared_impl(il, T, x, out, stream, err);
     }
+    void route_prefill(bool on) override { route_prefill_ = on; }
     bool graph_capable() const override { return true; }
     bool ensure_positions(int64_t positions, std::string& err) override;
     bool kv_pool_short() const override { return pool_short_; }
@@ -312,6 +313,7 @@ public:
 private:
     /// The rows layer `il`'s caches hold for `positions` positions.
     int64_t rows_of(int il, int64_t positions) const { return (int64_t) ctxp::cache_rows(positions, g_.compress_ratio[(size_t) il]); }
+    bool route_prefill_ = false;
     /// What `to` queues from now on runs after what `from` has queued so far (a branch's fork or join).
     static bool after(cudaStream_t from, cudaStream_t to, cudaEvent_t ev) {
         return cudaEventRecord(ev, from) == cudaSuccess && cudaStreamWaitEvent(to, ev, 0) == cudaSuccess;

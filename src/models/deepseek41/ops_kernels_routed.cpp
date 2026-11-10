@@ -8,6 +8,7 @@ namespace basalt::models::deepseek41 {
 bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, float* shared_out, void* stream,
                           std::string& err) {
     const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
+    TierScope profile(m_.tier_profile(), TierProfile::Routed);
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
     const int K = g_.n_used;
     if (T > m_.batch_rows() || T * K > kLookupK) {
@@ -36,6 +37,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         armed.peer = peer;
     }
     await_ids(st, T * K);
+    m_.hotspots().record(il, h_ids_, T * K, route_prefill_);
     // the window's distinct experts, each with its entries in row order (start: the entries' ranges, CSR)
     int32_t uniq[core::ExpertTier::kMaxK];
     int nu = 0;
@@ -87,6 +89,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     }
 
     // the GPU's share: the experts the VRAM tier holds; the fetched ones in a second plan, once their copies landed
+    TierScope gpu_profile(m_.tier_profile(), TierProfile::GpuSubmit);
     const auto gpu_share_L = [&](const kernels::NativeExpertLayout& lay, const WindowPlan& pl, void* dev_plan, int ng,
                                  int ne) {
         put_words(&pl, dev_plan, (int) (sizeof(WindowPlan) / 4), stream);
@@ -281,6 +284,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         join.now();
     }
     if (peer) {
+        TierScope finish_profile(m_.tier_profile(), TierProfile::PeerFinish);
         if (!peer->finish(nullptr, err)) return false;
     }
     // Release the weighted sum before a promotion calls the driver.
@@ -296,6 +300,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
 // Every id of the layer landed in the mapped ids (stage_ids writes them after the rows); the stream goes on meanwhile.
 // A launch that failed never writes them.
 void KernelOps::await_ids(cudaStream_t st, int n_ids) {
+    TierScope profile(m_.tier_profile(), TierProfile::RouteWait);
     if (sc_->ids_read) {   // a layer that failed left its ids behind
         core::window_sync::host_sync(st);
         return;
@@ -323,6 +328,7 @@ void KernelOps::await_ids(cudaStream_t st, int n_ids) {
 bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out, void* stream,
                 std::string& err) {
     const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
+    TierScope profile(m_.tier_profile(), TierProfile::Routed);
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
     const int K = g_.n_used;
     if (K > kMaxK) {
@@ -352,6 +358,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     }
     if (shared_out) await_ids(st, K);
     else core::window_sync::host_sync(st);
+    m_.hotspots().record(il, h_ids_, K, route_prefill_);
     core::ExpertTier::Lookup lk;
     if (!tier_->lookup(tl, h_ids_, K, lk, err)) return false;
     const int n_fetched = tier_->fetch(tl, lk);
@@ -570,6 +577,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         join.now();
     }
     if (peer) {
+        TierScope finish_profile(m_.tier_profile(), TierProfile::PeerFinish);
         if (!peer->finish(nullptr, err)) return false;
     }
     // Release the weighted sum before a promotion calls the driver.

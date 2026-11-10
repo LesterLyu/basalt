@@ -122,9 +122,26 @@ bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string&
 }  // namespace
 
 DsModel::~DsModel() {
+    tier_profile_.report();
     for (auto& arena : dense_) arena.reset();
     if (embd_fd_ >= 0) platform::close_fd(embd_fd_);
     if (experts_fd_ >= 0) platform::close_fd(experts_fd_);
+}
+
+std::string DsModel::expert_hotspots(const std::string& action) {
+    std::string result = hotspots_.command(action, geo().n_layers, geo().n_expert);
+    if (result.find("\"error\"") != std::string::npos) return result;
+    result.pop_back();
+    std::ostringstream out;
+    out << result << ",\"top_k\":" << geo().n_used << ",\"formats\":[";
+    for (size_t l = 0; l < pack_.experts.size(); ++l) {
+        const auto& e = pack_.experts[l];
+        if (l) out << ',';
+        out << "[\"" << ggml_type_name((ggml_type) e.gu_type) << "\",\""
+            << ggml_type_name((ggml_type) e.d_type) << "\"," << e.blob_bytes << ']';
+    }
+    out << "]}";
+    return out.str();
 }
 
 bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
@@ -699,6 +716,7 @@ std::string DsModel::gpu_report(int card) const {
 
 model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads,
                             std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
+    tier_profile_.enabled = req.diag_tier_timing;
     if (req.paths.empty()) return {model::Status::Error, "deepseek41: no model path"};
     if (!req.ple_io.empty() && req.ple_io != "direct" && req.ple_io != "ram")
         return {model::Status::Error, "deepseek41: --ple-io " + req.ple_io + ": direct or ram"};

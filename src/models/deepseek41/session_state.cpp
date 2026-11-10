@@ -73,7 +73,10 @@ model::Result Session::set_vram_reserve(int64_t mib, int64_t& expert_slots) {
     return {};
 }
 
-Session::ExpertCounts Session::expert_counts() const { return core::tier_counts(tiers()); }
+Session::ExpertCounts Session::expert_counts() const {
+    m_.tier_profile().report("request");
+    return core::tier_counts(tiers());
+}
 
 std::vector<Session::CardExperts> Session::experts_by_card() const { return core::tier_cards(tiers()); }
 
