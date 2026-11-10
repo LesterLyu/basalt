@@ -572,6 +572,7 @@ public:
         LossyWindow lossy(*this);
         in_prompt_ = false;
         if (r.n_tokens < 1) return {model::Status::Error, "deepseek41: empty decode window"};
+        for (const auto& ops : op_) if (ops) ops->route_prefill(false);
         if (r.row_tokens) {
             if (r.n_tokens > kMaxWindow) return {model::Status::Error, "deepseek41: the decode window is too long"};
             std::string err;
@@ -590,6 +591,7 @@ public:
     }
 
     model::Result prefill_chunk(const model::PrefillRequest& r) override {
+        for (const auto& ops : op_) if (ops) ops->route_prefill(true);
         if (!prefillp::may_resume(r.pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
         sync_rewind(r.pos);
         settle_tier();

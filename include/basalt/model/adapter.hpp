@@ -534,6 +534,8 @@ public:
     /// (model/multi_gpu.hpp gpu_parts_line): the peer's report when the model has one; empty: nothing to say.
     virtual std::string gpu_report(int card) const { return peer() ? peer()->peer_report((size_t) card) : std::string(); }
     virtual void memory_usage(core::MemoryUsage&) const {}
+    /// Host-only diagnostic control, callable by the input reader during inference.
+    virtual std::string expert_hotspots(const std::string&) { return "{\"supported\":false}"; }
 };
 
 /// A started model and its sessions.

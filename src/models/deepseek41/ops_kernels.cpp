@@ -983,6 +983,7 @@ public:
                                std::string& err) override {
         return routed_run(il, w, out, nullptr, stream, err);
     }
+    void route_prefill(bool on) override { route_prefill_ = on; }
 
     bool routed_and_shared_staged(int il, const float*, const int32_t*, const float* w, float* out, float* shared_out,
                                   void* stream, std::string& err) override {
@@ -1027,6 +1028,7 @@ public:
             armed.peer = peer;
         }
         await_ids(st, T * K);
+        m_.hotspots().record(il, h_ids_, T * K, route_prefill_);
         // the window's distinct experts, each with its entries in row order (start: the entries' ranges, CSR)
         int32_t uniq[core::ExpertTier::kMaxK];
         int nu = 0;
@@ -1373,6 +1375,7 @@ public:
         }
         if (shared_out) await_ids(st, K);
         else core::window_sync::host_sync(st);
+        m_.hotspots().record(il, h_ids_, K, route_prefill_);
         core::ExpertTier::Lookup lk;
         if (!tier_->lookup(tl, h_ids_, K, lk, err)) return false;
         const int n_fetched = tier_->fetch(tl, lk);
@@ -1652,6 +1655,7 @@ public:
 private:
     /// The rows layer `il`'s caches hold for `positions` positions.
     int64_t rows_of(int il, int64_t positions) const { return (int64_t) ctxp::cache_rows(positions, g_.compress_ratio[(size_t) il]); }
+    bool route_prefill_ = false;
     /// What `to` queues from now on runs after what `from` has queued so far (a branch's fork or join).
     static bool after(cudaStream_t from, cudaStream_t to, cudaEvent_t ev) {
         return cudaEventRecord(ev, from) == cudaSuccess && cudaStreamWaitEvent(to, ev, 0) == cudaSuccess;

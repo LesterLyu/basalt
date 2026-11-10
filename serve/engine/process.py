@@ -208,7 +208,7 @@ def relay_auto_flags(line: str) -> bool:
 
 # First words of the stdout lines the server reads (or knowingly ignores); any other line is the engine talking to
 # its log, such as a device-side trap message.
-PROTOCOL_LINES = (AUTO_FLAGS, "MEMORY ", "INFO ", "CONV ", "READY", "T ", "P ", "PP ", "PL ", "PT ", "RESUME ", "REUSED ", "DONE", "ERR",
+PROTOCOL_LINES = (AUTO_FLAGS, "MEMORY ", "HOTSPOTS ", "INFO ", "CONV ", "READY", "T ", "P ", "PP ", "PL ", "PT ", "RESUME ", "REUSED ", "DONE", "ERR",
                   "PROMPT ", "PMATCH ", "BADM ", "BWAIT ", "BT ", "BP ", "BDONE ", "YIELDED ", "VRAM ", "TRACE ", "ENC ", "VIDEO ") + CONSOLE_LINES
 
 
@@ -401,6 +401,10 @@ class ProcessEngine:
         self.video = None                # the in-engine encoder's VIDEO line: "on ..." or "off <reason>"
         self.conversation = {}           # the cache's figures from the engine's CONV lines; this process's only
         self.conversation_totals = None  # cumulative restore counts/tokens/ms from CONV restore lines; this process's only
+        self.hotspot_q = queue.Queue()
+        self.hotspot_lock = threading.Lock()
+        self.hotspot_seq = 0
+        self.wlock = threading.Lock()                   # also used by control-only/lazy engines
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total) prompt tokens, from PP lines
         self.silent_note = None
@@ -610,11 +614,15 @@ class ProcessEngine:
     def _pump(self):
         proc, lines, log = self.proc, self.lines, self.log   # a restart replaces all three
         slot_q, prompt_q, trace_q = self.slot_q, self.prompt_q, self.trace_q
+        hotspot_q = self.hotspot_q
         line = None
         try:
             for line in proc.stdout:
                 line = engine_line(line)
                 log_unparsed(line, log)
+                if line.startswith("HOTSPOTS "):
+                    hotspot_q.put(line)
+                    continue
                 if line.startswith("MEMORY "):
                     if self.proc is proc:
                         self._note_memory(line)
@@ -680,6 +688,7 @@ class ProcessEngine:
             lines.put(None)
             prompt_q.put(None)
             trace_q.put(None)
+            hotspot_q.put(None)
             for q in slot_q:
                 q.put(None)
 
@@ -743,6 +752,39 @@ class ProcessEngine:
 
     def ram_usage(self) -> dict:
         return dict(getattr(self, "_memory_snapshot", ({}, {}))[1])
+
+    def expert_hotspots(self, action="status", timeout=10.0) -> dict:
+        """Host-only counters use their own reply channel, including during a live single-slot request."""
+        if action not in ("status", "start", "pause", "reset"):
+            raise ValueError("unknown hotspot action")
+        if not self.alive():
+            return {"supported": False, "reason": "Load the model to record expert hotspots."}
+        if not self.info.get("expert_hotspots_protocol"):
+            return {"supported": False, "reason": "This engine build does not support live expert recording."}
+        with self.hotspot_lock:
+            proc, replies = self.proc, self.hotspot_q
+            self.hotspot_seq += 1
+            seq = self.hotspot_seq
+            self._send(f"HOTSPOTS {seq} {action}")
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    line = replies.get(timeout=max(0.001, deadline - time.monotonic()))
+                except queue.Empty:
+                    raise ValueError("the engine did not answer the hotspot command") from None
+                if line is None or self.proc is not proc:
+                    raise EngineDied("the engine ended during the hotspot command")
+                _, reply_seq, payload = line.split(" ", 2)
+                if int(reply_seq) == seq:
+                    out = json.loads(payload)
+                    if "error" in out:
+                        raise ValueError(out["error"])
+                    if not out.get("supported"):
+                        out["reason"] = "Live expert recording is not available for this model."
+                    out["engine_session"] = f"{proc.pid}:{self.gen}"
+                    return out
+                if time.monotonic() >= deadline:
+                    raise ValueError("the engine did not answer the hotspot command")
 
     def death_note(self) -> str:
         """What is known of why the engine ended: its exit code or signal and its last error line, never a guess."""
@@ -2212,14 +2254,15 @@ class ProcessEngine:
         head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
             f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
         try:
-            if text is not None:
-                body = text.text
-                clip = " clip=1" if text.clip else ""
-                self.proc.stdin.write(f"GENT {int(max_new)}{self.sampling_keys(sampling or {})}{clip} "
-                                      f"{len(body.encode('utf-8'))}{text.header_words()}\n{body}")
-            else:
-                self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
-            self.proc.stdin.flush()
+            with self.wlock:
+                if text is not None:
+                    body = text.text
+                    clip = " clip=1" if text.clip else ""
+                    self.proc.stdin.write(f"GENT {int(max_new)}{self.sampling_keys(sampling or {})}{clip} "
+                                          f"{len(body.encode('utf-8'))}{text.header_words()}\n{body}")
+                else:
+                    self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
+                self.proc.stdin.flush()
         except OSError:                                  # the pipe is gone: the engine died
             raise self._died() from None
         done = False
@@ -2322,8 +2365,7 @@ class ProcessEngine:
             if not done:                                  # consumer left early: STOP and drain to DONE
                 if self.can_stop:
                     try:
-                        self.proc.stdin.write("STOP\n")
-                        self.proc.stdin.flush()
+                        self._send("STOP")
                     except OSError:
                         pass
                 # never wait untimed: this holds the request FIFO. With STOP the whole drain gets the current
@@ -2392,9 +2434,10 @@ class ProcessEngine:
         try:
             if not exited:
                 try:
-                    self.proc.stdin.write("QUIT\n")
-                    self.proc.stdin.flush()
-                    self.proc.stdin.close()  # the engine must see EOF before shutdown
+                    with self.wlock:
+                        self.proc.stdin.write("QUIT\n")
+                        self.proc.stdin.flush()
+                        self.proc.stdin.close()  # the engine must see EOF before shutdown
                     self.proc.wait(timeout=self.quit_s)
                 except (OSError, ValueError, subprocess.TimeoutExpired):
                     try:
