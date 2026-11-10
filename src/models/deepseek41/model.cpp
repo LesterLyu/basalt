@@ -237,6 +237,13 @@ std::unique_ptr<ExpertRam> DsModel::acquire_expert_ram(uint64_t bytes) const {
     return ram;
 }
 
+void DsModel::trim_expert_ram_pool(uint64_t limit) const {
+    while (swap_pool_bytes_ > limit && !swap_pool_.empty()) {
+        swap_pool_bytes_ -= swap_pool_.back()->allocated();
+        swap_pool_.pop_back();
+    }
+}
+
 void DsModel::recycle_expert_ram(std::unique_ptr<ExpertRam> ram) const {
     TierScope scope(tier_profile_,TierProfile::Recycle);
     constexpr uint64_t capacity = 1ull<<30;
@@ -474,7 +481,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     // runs only once every card's tier reports 0 file-backed experts.
     if (card == 0) {
         s.host.open = [this](std::string& err) {
-            if (tiers_.vision && !vision_blas().open(err)) return false;
+            if (tiers_.vision && vision_device() == device_ && !vision_blas().open(err)) return false;
             return prompt_host_.open(*this, 0, sessions(), tiers_.vision, err);
         };
         s.host.bytes = [this] { return prompt_host_.bytes() + (engram_ ? engram_->ram_bytes() : 0); };
@@ -901,6 +908,9 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         tiers_.vram_reserve_mib = reserve.mib;
     }
     gpus_ = req.gpus;
+    if (req.vision_device >= 0 && req.vision_device != device_ &&
+        (gpus_.cards.size() < 2 || req.vision_device != gpus_.cards[1].device))
+        return {model::Status::Error, "deepseek41: --vision-gpu must name the main card or its first helper"};
     drafter_card_ = 0;
     split_dsp_head_ = split_dsp_card0_ = 0;
     split_need_.clear();

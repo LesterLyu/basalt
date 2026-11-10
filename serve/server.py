@@ -271,6 +271,11 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
                 for flag, value in (("--gpu-mode", gpu_text(a.gpu_mode)), ("--gpu-share", gpu_text(a.gpu_share))):
                     if value:
                         cfg["args"] += [flag, value]
+            image_card = (cfg.get("vision") or {}).get("card")
+            if image_card is not None and cfg["vision"].get("mode") == "dynamic":
+                if image_card not in cfg["gpu_smi"]:
+                    fail(f"vision: GPU {image_card} must be included in this model's --gpu selection")
+                cfg["args"] += ["--vision-gpu", str(cfg["gpu_smi"].index(image_card))]
     for flag in a.skipped:
         lines.append(tagged("engine", f"{flag[2:]} from the top level: this model has no such flag, skipped"))
     cfg["items"] = start_items(file_engine, cli_engine,
