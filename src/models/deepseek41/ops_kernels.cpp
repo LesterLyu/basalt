@@ -1297,12 +1297,13 @@ public:
             join.tier = tier_.get();
             join.now();
         }
-        if (cpu || reading) tier_->promote(tl, lk);
         if (peer) {
             TierScope finish_profile(m_.tier_profile(), TierProfile::PeerFinish);
             if (!peer->finish(nullptr, err)) return false;
         }
+        // Let the sum run before a promotion makes a driver call that may wait on it.
         jw.raise();
+        if (cpu || reading || n_fetched) tier_->promote(tl, lk);
         tier_->mark_gap(st);   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
         tier_->pump(-1, 2 + T);
         for (int r = 0; r < T * K; ++r) h_ids_[r] = kIdPending;
@@ -1620,12 +1621,13 @@ public:
             join.tier = tier_.get();
             join.now();
         }
-        if (cpu || reading) tier_->promote(tl, lk);
         if (peer) {
             TierScope finish_profile(m_.tier_profile(), TierProfile::PeerFinish);
             if (!peer->finish(nullptr, err)) return false;
         }
+        // Let the sum run before a promotion makes a driver call that may wait on it.
         jw.raise();
+        if (cpu || reading || n_fetched) tier_->promote(tl, lk);
         tier_->mark_gap(st);
         tier_->pump(-1, 3);
         for (int k = 0; k < K; ++k) h_ids_[k] = kIdPending;
