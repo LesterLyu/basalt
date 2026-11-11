@@ -123,7 +123,7 @@ public:
     const uint64_t* slot_offsets() const { return off_.empty() ? nullptr : off_.data(); }
     void close();
 
-    bool valid() const { return base_ != nullptr; }
+    bool valid() const { return base_ != nullptr || malloc_slab_backed(); }
     /// The slots usable now: all of them, unless `shrink` gave the tail's VRAM back - then the ones wholly inside the
     /// VRAM still backed, always a prefix.  The prompt path's loan (the last slots) and every report follow this;
     /// `full_slots()` is what `open` allocated.
@@ -144,13 +144,20 @@ public:
     /// prompt path's loan all hold addresses into it).  0 (the default): one cudaMalloc.  The slots past `slots()`
     /// after a shrink must hold no resident expert and no loan: the CALLER evicts them first (they become CPU misses).
     void set_segment_bytes(int64_t seg_bytes) { seg_req_ = seg_bytes > 0 ? seg_bytes : 0; }
+    /// Reserve the full segmented address range but initially back only this prefix; -1 backs all of it.
+    void set_initial_bytes(int64_t bytes) { initial_req_ = bytes; }
     /// **THE ELASTIC TAIL.**  With `tail_bytes` set before `open`/`open_sized` (and no segment size), the arena is
     /// segmented too: large segments up to the last `tail_bytes`, then segments of the driver's granularity, so the
     /// tail can be lent to the elastic KV pools one granule at a time (`shrink`/`grow`, same rules as above).
     void set_elastic_tail(int64_t tail_bytes) { tail_req_ = tail_bytes > 0 ? tail_bytes : 0; }
     /// The bytes of the granule-sized tail (0 when there is none).
     int64_t elastic_bytes() const;
-    bool segmented() const { return !segs_.empty(); }
+    bool segmented() const { return !segs_.empty() || malloc_slab_backed(); }
+    /// Use independent, slot-aligned CUDA allocations for a sized arena, optionally starting with a backed prefix.
+    void set_malloc_slabs(bool on) { malloc_slabs_requested_ = on; }
+    bool malloc_slab_backed() const { return !slabs_.empty(); }
+    /// The largest malloc slab boundary at or below keep_bytes.
+    uint64_t malloc_slab_boundary(uint64_t keep_bytes) const;
     int64_t segment_bytes() const { return seg_; }
     /// Bytes of the arena backed by VRAM now (a whole number of segments; the arena when not segmented).
     int64_t mapped_bytes() const;
@@ -244,8 +251,11 @@ private:
     bool open_segmented(uint64_t want, std::string& err);
     void release_segmented();
     uint8_t* base_ = nullptr;
+    bool malloc_slabs_requested_ = false;
+    std::vector<uint8_t*> slabs_;  // independently allocated; entries past the backed prefix are null
     int64_t live_slots_ = 0;   // slots() - all of them unless shrunk
     int64_t seg_req_ = 0;   // the segment size asked for (0: one cudaMalloc)
+    int64_t initial_req_ = -1;   // initially mapped bytes of a segmented arena (-1: all)
     int64_t seg_ = 0;   // the segment size used (a multiple of the driver's granularity)
     uint64_t reserved_ = 0;   // the reserved address range's size
     std::vector<unsigned long long> segs_;   // each segment's physical handle (0: unmapped)

@@ -178,6 +178,7 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
         at += n;
     }
     for (size_t i = 0; i < segs_.size(); ++i) {
+        if (initial_req_ >= 0 && seg_off_[i] >= initial_req_) break;
         segs_[i] = vmm::map(base_ + seg_off_[i], (uint64_t) seg_size_[i]);
         if (segs_[i] == 0) {
             char buf[200];
@@ -194,9 +195,12 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
 }
 
 void ExpertCache::release_segmented() {
-    if (base_ != nullptr) cudaDeviceSynchronize();
-    for (size_t i = 0; i < segs_.size(); ++i)
-        if (segs_[i] != 0) vmm::unmap(base_ + seg_off_[i], (uint64_t) seg_size_[i], segs_[i]);
+    if (mapped_segs_ > 0) cudaDeviceSynchronize();
+    for (size_t i = 0; i < segs_.size(); ++i) {
+        if (segs_[i]) vmm::unmap(base_ + seg_off_[i], (uint64_t) seg_size_[i], segs_[i]);
+    }
+    for (auto* slab : slabs_) if (slab) cudaFree(slab);
+    slabs_.clear();
     if (base_ != nullptr && reserved_ > 0) vmm::release_range(base_, reserved_);
     segs_.clear();
     seg_off_.clear();
@@ -207,8 +211,16 @@ void ExpertCache::release_segmented() {
 }
 
 int64_t ExpertCache::mapped_bytes() const {
-    if (segs_.empty()) return base_ != nullptr ? full_bytes() : 0;
+    if (!segmented()) return base_ != nullptr ? full_bytes() : 0;
     return mapped_segs_ > 0 ? seg_off_[(size_t) mapped_segs_ - 1] + seg_size_[(size_t) mapped_segs_ - 1] : 0;
+}
+
+uint64_t ExpertCache::malloc_slab_boundary(uint64_t keep_bytes) const {
+    if (!malloc_slab_backed() || mapped_segs_ == 0) return 0;
+    if (keep_bytes >= (uint64_t) mapped_bytes()) return (uint64_t) mapped_bytes();
+    const auto end = seg_off_.begin() + mapped_segs_;
+    const auto next = std::upper_bound(seg_off_.begin(), end, (int64_t) keep_bytes);
+    return next == seg_off_.begin() ? 0 : (uint64_t) *(next - 1);
 }
 
 int64_t ExpertCache::slots_within(int64_t bytes) const {
@@ -221,8 +233,9 @@ int64_t ExpertCache::slots_within(int64_t bytes) const {
 
 int64_t ExpertCache::slots_after_shrink(int64_t keep_bytes) const {
     int64_t keep = 0;
-    while (keep < (int64_t) segs_.size() && seg_off_[(size_t) keep] < keep_bytes) ++keep;
-    if (segs_.empty() || keep >= mapped_segs_) return slots();
+    while (keep < mapped_segs_ && seg_off_[(size_t) keep] < keep_bytes) ++keep;
+    if (malloc_slab_backed() && initial_req_ < 0) keep = std::max<int64_t>(1, keep);
+    if (keep >= mapped_segs_) return slots();
     const int64_t kept = keep > 0 ? seg_off_[(size_t) keep - 1] + seg_size_[(size_t) keep - 1] : 0;
     return slots_within(kept);
 }
@@ -244,24 +257,29 @@ int64_t ExpertCache::seg_start_below(int64_t pos) const {
 }
 
 bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
-    if (segs_.empty()) {
+    if (!segmented()) {
         err = "the expert cache is not segmented (the engine needs --vram-elastic)";
         return false;
     }
     int64_t keep = 0;   // the segments [0, keep) hold the first keep_bytes
-    while (keep < (int64_t) segs_.size() && seg_off_[(size_t) keep] < keep_bytes) ++keep;
+    while (keep < mapped_segs_ && seg_off_[(size_t) keep] < keep_bytes) ++keep;
+    if (malloc_slab_backed() && initial_req_ < 0) keep = std::max<int64_t>(1, keep);
     if (keep >= mapped_segs_) return true;
     if (cudaDeviceSynchronize() != cudaSuccess) {
         err = std::string("the device failed before the cache shrank: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
     for (int64_t i = mapped_segs_ - 1; i >= keep; --i) {
-        if (!vmm::unmap(base_ + seg_off_[(size_t) i], (uint64_t) seg_size_[(size_t) i], segs_[(size_t) i])) {
+        const size_t at = (size_t) i;
+        const bool ok = malloc_slab_backed() ? cudaFree(slabs_[at]) == cudaSuccess
+                                           : vmm::unmap(base_ + seg_off_[at], (uint64_t) seg_size_[at], segs_[at]);
+        if (!ok) {
             err = "the driver refused to release an expert-cache segment";
             live_slots_ = slots_within(mapped_bytes());
             return false;
         }
-        segs_[(size_t) i] = 0;
+        if (malloc_slab_backed()) slabs_[at] = nullptr;
+        else segs_[at] = 0;
         mapped_segs_ = i;
     }
     live_slots_ = slots_within(mapped_bytes());
@@ -271,15 +289,25 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
 }
 
 bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
-    if (segs_.empty()) {
+    if (!segmented()) {
         err = "the expert cache is not segmented (the engine needs --vram-elastic)";
         return false;
     }
-    while (mapped_segs_ < (int64_t) segs_.size() &&
+    while (mapped_segs_ < (int64_t) seg_off_.size() &&
            seg_off_[(size_t) mapped_segs_] + seg_size_[(size_t) mapped_segs_] <= want_bytes) {
         const size_t i = (size_t) mapped_segs_;
-        segs_[i] = vmm::map(base_ + seg_off_[i], (uint64_t) seg_size_[i]);
-        if (segs_[i] == 0) {
+        bool ok;
+        if (malloc_slab_backed()) {
+            void* p = nullptr;
+            const size_t bytes = (size_t) seg_size_[i] + kReadPast;
+            ok = cudaMalloc(&p, bytes) == cudaSuccess && cudaMemset(p, 0, bytes) == cudaSuccess;
+            if (ok) slabs_[i] = static_cast<uint8_t*>(p);
+            else if (p) cudaFree(p);
+        } else {
+            segs_[i] = vmm::map(base_ + seg_off_[i], (uint64_t) seg_size_[i]);
+            ok = segs_[i] != 0;
+        }
+        if (!ok) {
             (void) cudaGetLastError();
             err = "the driver has no VRAM for another expert-cache segment";
             live_slots_ = slots_within(mapped_bytes());
@@ -317,7 +345,9 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     // and the two numbers are named in the refusal.
     size_t free_b = 0, total_b = 0;
     if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) {
-        if ((uint64_t) free_b < want) {
+        const uint64_t initial = seg_req_ > 0 && initial_req_ >= 0 ?
+            std::min(want, ((uint64_t)initial_req_ + seg_req_ - 1) / seg_req_ * seg_req_) : want;
+        if ((uint64_t) free_b < initial) {
             char buf[320];
             std::snprintf(buf, sizeof buf,
                           "ExpertCache: %lld slots x %lld B = %.2f GiB, but only %.2f GiB of VRAM is free "
@@ -342,7 +372,8 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     }
     // Zeroed so a slot read before it is filled is a DETERMINISTIC wrong answer rather than whatever the
     // allocator handed back.  A stale block of a previous process's memory would still sum to finite floats.
-    if (cudaMemset(base_, 0, (size_t) want) != cudaSuccess) {
+    const uint64_t mapped = segs_.empty() ? want : mapped_bytes();
+    if (mapped && cudaMemset(base_, 0, (size_t) mapped) != cudaSuccess) {
         err = "ExpertCache: cudaMemset of the slot arena failed";
         close();
         return false;
@@ -350,10 +381,10 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
 
     residency_.assign((size_t) (n_layers * n_expert), kNotResident);
     slots_ = n_slots;
-    live_slots_ = n_slots;
     n_layers_ = n_layers;
     n_expert_ = n_expert;
     blob_ = blob_bytes;
+    live_slots_ = slots_within(mapped);
     next_free_ = 0;
     fills_ = 0;
     admitted_ = 0;
@@ -378,14 +409,50 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
         off[i + 1] = off[i] + ((uint64_t) slot_bytes[i] + 255) / 256 * 256;
         mx = slot_bytes[i] > mx ? slot_bytes[i] : mx;
     }
-    // one allocation of the summed size and kReadPast more, through the uniform path's checks: n "slots" of 1 byte. open()
-    // zeroes all of it: a kernel's last loads read past a blob into the next slot (or past the last one) and multiply what
-    // they find by zero activations, so an empty slot must hold finite values
-    if (!open((int64_t) (off.back() + kReadPast), n_layers, n_expert, 1, err)) return false;
+    // Split only between complete slots and at the initial prefix.
+    if (malloc_slabs_requested_ && seg_req_ > 0 && !tail_req_) {
+        close();
+        const uint64_t initial = initial_req_ < 0 ? off.back() : std::min(off.back(), (uint64_t)initial_req_);
+        const uint64_t backed = *std::lower_bound(off.begin(), off.end(), initial);
+        size_t free_b = 0, total_b = 0;
+        if (n_layers <= 0 || n_expert <= 0 ||
+            (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b < backed)) {
+            err = "ExpertCache: not enough free VRAM for malloc slabs";
+            return false;
+        }
+        n_layers_ = n_layers;
+        n_expert_ = n_expert;
+        residency_.assign((size_t) (n_layers * n_expert), kNotResident);
+        seg_ = seg_req_;
+        for (size_t first = 0; first < slot_bytes.size();) {
+            uint64_t limit = off[first] + (uint64_t)seg_;
+            if (off[first] < backed) limit = std::min(limit, backed);
+            const auto end = std::upper_bound(off.begin() + first + 1, off.end(), limit);
+            const size_t next = std::max(first + 1, (size_t) (end - off.begin() - 1));
+            const size_t bytes = (size_t) (off[next] - off[first]);
+            void* p = nullptr;
+            if (off[first] < backed) {
+                if (cudaMalloc(&p, bytes + kReadPast) != cudaSuccess || cudaMemset(p, 0, bytes + kReadPast) != cudaSuccess) {
+                    if (p) cudaFree(p);
+                    err = "ExpertCache: cudaMalloc failed for a cache slab";
+                    close();
+                    return false;
+                }
+                ++mapped_segs_;
+            }
+            seg_off_.push_back((int64_t) off[first]);
+            seg_size_.push_back((int64_t) bytes);
+            slabs_.push_back(static_cast<uint8_t*>(p));
+            first = next;
+        }
+    } else {
+        // one allocation of the summed size, through the uniform path's checks: n "slots" of 1 byte
+        if (!open((int64_t) (off.back() + kReadPast), n_layers, n_expert, 1, err)) return false;
+    }
     slots_ = (int64_t) slot_bytes.size();
-    live_slots_ = slots_;
     blob_ = mx;
     off_ = std::move(off);
+    live_slots_ = slots_within(mapped_bytes());
     // each layer's cursor at the bottom of its own range, as open() seeds it - open() above ran on byte-sized "slots",
     // so its seeds are not slot indices
     layer_next_.assign((size_t) (n_layers > 0 ? n_layers : 0), 0);
@@ -399,7 +466,7 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
 
 void ExpertCache::close() {
     off_.clear();
-    if (!segs_.empty()) {
+    if (segmented()) {
         release_segmented();
     } else if (base_ != nullptr) {
         cudaFree(base_);
@@ -454,13 +521,16 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
 }
 
 uint8_t* ExpertCache::device_slot(int32_t slot) {
-    if (slot < 0 || slot >= live_slots_) return nullptr;
-    if (!off_.empty()) return base_ + off_[(size_t) slot];
-    return base_ + (size_t) slot * (size_t) blob_;
+    return const_cast<uint8_t*>(static_cast<const ExpertCache&>(*this).device_slot(slot));
 }
 
 const uint8_t* ExpertCache::device_slot(int32_t slot) const {
     if (slot < 0 || slot >= live_slots_) return nullptr;
+    if (malloc_slab_backed()) {
+        const auto offset = (int64_t) off_[(size_t) slot];
+        const size_t i = (size_t) (std::upper_bound(seg_off_.begin(), seg_off_.end(), offset) - seg_off_.begin() - 1);
+        return slabs_[i] + (offset - seg_off_[i]);
+    }
     if (!off_.empty()) return base_ + off_[(size_t) slot];
     return base_ + (size_t) slot * (size_t) blob_;
 }

@@ -4,6 +4,7 @@
 // Needs a CUDA device with virtual memory management (exits 77 without one).
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vmm.hpp"
 
 #include <cuda_runtime.h>
 
@@ -44,6 +45,60 @@ bool check(const basalt::core::ExpertCache& c, int64_t to, int64_t blob) {
     }
     return true;
 }
+int test_malloc_slabs() {
+    constexpr int64_t M = 1ll << 20;
+    const std::vector<int64_t> sizes{3*M,3*M,3*M,5*M,2*M,7*M,2*M,4*M};
+    basalt::core::ExpertCache c;
+    c.set_segment_bytes(8*M);
+    c.set_malloc_slabs(true);
+    std::string err;
+    if (!c.open_sized(sizes,2,8,err) || !c.malloc_slab_backed() || c.slots() != 8)
+        return fail("malloc slab open",err);
+    const auto put = [&](int from, int until = 8) {
+        for (int i=from; i<until; ++i) {
+            std::vector<uint8_t> data((size_t)sizes[i],(uint8_t)(i+19));
+            if (!c.fill_slot_blocking(i,data.data(),err,sizes[i])) return false;
+        }
+        return true;
+    };
+    const auto verify = [&](int until) {
+        for (int i=0; i<until; ++i) {
+            std::vector<uint8_t> data((size_t)sizes[i],(uint8_t)(i+19));
+            if (!c.verify_slot(i,data.data(),err,sizes[i])) return false;
+        }
+        return true;
+    };
+    auto* first = c.device_slot(0);
+    if (!put(0) || c.malloc_slab_boundary(10*M) != 6*M || c.malloc_slab_boundary(14*M) != 14*M)
+        return fail("malloc slab boundaries",err);
+    const auto before = free_vram();
+    if (!c.shrink(14*M,err) || c.slots() != 4 || c.mapped_bytes() != 14*M ||
+        c.device_slot(4) != nullptr || c.device_slot(0) != first || !verify(4))
+        return fail("malloc slab shrink",err);
+    if (free_vram() < before + 15*M) return fail("malloc slab did not release VRAM");
+    if (!c.grow(23*M,err) || c.slots() != 6 || !c.grow(c.full_bytes(),err) || c.slots() != 8 ||
+        c.device_slot(0) != first || !verify(4) || !put(4) || !verify(8))
+        return fail("malloc slab grow and refill",err);
+    c.close();
+    if (c.valid() || c.segmented()) return fail("malloc slab close");
+    for (const int64_t prefix : {0*M, 9*M}) {
+        c.set_initial_bytes(prefix);
+        const int64_t live = prefix ? 3 : 0;
+        if (!c.open_sized(sizes,2,8,err) || !c.valid() || !c.malloc_slab_backed() ||
+            c.full_slots() != 8 || c.slots() != live || c.mapped_bytes() != prefix || c.device_slot((int32_t)live))
+            return fail("malloc slab initial prefix",err);
+        if ((live && (!put(0, (int)live) || !verify(live))) || !c.grow(c.full_bytes(),err) ||
+            c.slots() != 8 || !put((int)live) || !verify(8))
+            return fail("malloc slab prefix grow",err);
+        if (c.slots_after_shrink(0) != 0 || !c.shrink(0,err) || !c.valid() || c.slots() || c.mapped_bytes() || c.device_slot(0))
+            return fail("malloc slab lend all",err);
+        if (!c.grow(c.full_bytes(),err) || !put(0) || !verify(8)) return fail("malloc slab recover after lend all",err);
+        c.close();
+        if (c.valid() || c.segmented()) return fail("malloc prefix close");
+    }
+    std::puts("expert cache malloc slabs: mixed slot boundaries, release and byte-for-byte refill");
+    return 0;
+}
 }  // namespace
 
 int main() {
@@ -52,6 +107,7 @@ int main() {
         std::puts("no CUDA device: skipped");
         return 77;
     }
+    if (basalt::core::vmm::tcc_mode()) return test_malloc_slabs();
     constexpr int64_t kBlob = 1 << 20, kSlots = 96, kSeg = 8ll << 20;
     for (int sized = 0; sized < 2; ++sized) {
         basalt::core::ExpertCache c;
@@ -95,6 +151,27 @@ int main() {
             return fail("slots_within / bytes_of");
         c.close();
         if (c.valid() || c.slots() != 0) return fail("close");
+    }
+    // A reserved arena can start empty or with a physical prefix, for uniform and sized slots.
+    for (int sized = 0; sized < 2; ++sized) for (int initial : {0,25}) {
+        basalt::core::ExpertCache c;
+        c.set_segment_bytes(kSeg);
+        c.set_initial_bytes((int64_t)initial<<20);
+        std::string err;
+        const bool ok = sized ? c.open_sized(std::vector<int64_t>(kSlots,kBlob),4,64,err)
+                              : c.open(kSlots,4,64,kBlob,err);
+        if (!ok) return fail("initial prefix open",err);
+        const int64_t live = initial ? 32 : 0;
+        if (!c.valid() || c.full_slots() != kSlots || c.slots() != live || c.mapped_bytes() != live*kBlob)
+            return fail("initial prefix sizes");
+        uint8_t* const first = c.device_slot(0);
+        if (!fill(c,0,live,kBlob)) return fail("initial prefix fill");
+        if (!c.grow(c.full_bytes(),err) || c.slots() != kSlots || c.device_slot(0) != first || !check(c,live,kBlob))
+            return fail("initial prefix grow",err);
+        if (!fill(c,live,kSlots,kBlob) || !check(c,kSlots,kBlob)) return fail("initial prefix contents");
+        if (!c.shrink(0,err) || c.slots() != 0 || c.mapped_bytes() != 0 || !c.valid()) return fail("lend all prefix",err);
+        if (!c.grow(c.full_bytes(),err) || !fill(c,0,kSlots,kBlob) || !check(c,kSlots,kBlob))
+            return fail("restore empty prefix",err);
     }
     // the elastic tail: large head segments, granule-sized ones over the last bytes; a shrink by whole granules
     {
