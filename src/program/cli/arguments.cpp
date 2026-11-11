@@ -51,6 +51,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::max_new: o.max_new = v.number; break;
     case Flag::max_context: o.max_context = v.number; break;
     case Flag::diag_dump: o.diag_dump = text; break;
+    case Flag::diag_memory: o.diag_memory = true; break;
     case Flag::diag_tier_ram: o.diag_tier_ram = (int) v.number; break;
     case Flag::diag_tier_vram: o.diag_tier_vram = (int) v.number; break;
     case Flag::diag_tier_frozen: o.diag_tier_frozen = true; break;

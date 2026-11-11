@@ -52,6 +52,7 @@ struct CommonOptions {
     /// Slots of VRAM-resident experts.  **0 = off, and off is the default.**  Switching the cache on moves work off the
     /// CPU pool (the model's hit kernel).
     int expert_cache = model::flag_default::expert_cache;
+    int prefill_chunk = 16384;        ///< maximum prompt chunk; the engine shrinks it to fit available memory
     /// Multi-GPU: the VRAM a card after the main one leaves free
     int peer_reserve_mib = model::flag_default::peer_reserve_mib;
     bool no_prompt_skip = false;  ///< --no-prompt-skip: every prompt row through every layer
@@ -134,15 +135,21 @@ struct CommonOptions {
     /// fixed costs, so greedy requests replayed one at a time repeat their text and expert placement.  For benchmarks.
     bool reproducible = false;
     bool gpu_single_miss = false;      ///< fetch a lone RAM expert for the main GPU
+    bool keep_main_expert_homes = false; ///< keep DeepSeek's main-GPU expert homes when RAM could hold copies
+    bool exclusive_main_cache = false; ///< return DeepSeek's loanable experts from the GPU only when their slots are borrowed
+    int main_promote_misses = 3;       ///< --ds-main-promote-misses: misses needed to cache a main-GPU expert
     std::string spec_oracle;
     int draft_experts = model::flag_default::draft_experts;   ///< --draft-experts N: the drafter's routed experts each stage keeps (0: all)
     int drafter_device = model::flag_default::diag_drafter_gpu;   ///< --diag-drafter-gpu N: the CUDA device it runs on (-1: the main card)
     bool diag_teacher = false;         ///< --diag-teacher: --spec-oracle's tokens go on whatever the picks
+    bool diag_tier_timing = false;
+    bool diag_memory = false;
     bool diag_tier_frozen = false;     ///< --diag-tier-frozen: the VRAM tier keeps what it holds
     bool diag_sleep_refuse = false;    ///< --diag-sleep-refuse: a SLEEP is refused after the peer tiers sleep
     std::string diag_dump;                 ///< --diag-dump DIR: a model's per-layer tensors, off by default
     /// --diag-tier-ram / --diag-tier-vram: fixed expert-tier sizes
     int diag_tier_ram = model::flag_default::diag_tier_ram, diag_tier_vram = model::flag_default::diag_tier_vram;
+    int diag_tier_peer = -1;         ///< diagnostic cap for the helper's experts per layer
     bool diag_serial_prompt = false;       ///< --diag-serial-prompt: an adapter model reads its prompt one decode step at a time
     std::string diag_logits;               ///< --diag-logits FILE: an adapter model writes the logits of each decoded row
     bool diag_batch_check = false;         ///< --diag-batch-check: the batch conformance check over --max-running N sessions (model/batch_check.hpp)
@@ -165,6 +172,7 @@ struct CommonOptions {
     /// model file's `vision/mmproj` section in place; its weights stay in pinned host memory; each ENC command borrows
     /// expert-cache slots, encodes in them and refills them.
     bool vision_in_engine = false;
+    int vision_device = -1;           ///< in-engine image encoder's CUDA device (-1: the main card)
     /// --serve: how many conversation checkpoints to keep between requests (0 = every request reads its whole prompt
     /// again).  One is the GDN recurrence of the 36 layers, the QSA indexer tails and the PLE history (~118 MB of host
     /// RAM); the KV cache itself is positional and stays where it is.

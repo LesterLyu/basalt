@@ -104,7 +104,7 @@ Command line `--name`; the Where column says which config block takes it.
 | `thinking-temperature` | server | number >= 0 | the model file's `sampling`, else off | Default `thinking_temperature` for a request that leaves it out: the thinking block's temperature; `temperature` applies after `</think>`. See [sampling](sampling.md). |
 | `reasoning-effort` | entry | `none`, `low`, `medium`, `high`, `xhigh` or `max` | unset (the template's default) | Reasoning effort for requests that name no effort, thinking switch or budget. See [sampling](sampling.md). |
 | `reasoning-budget-tokens` | entry | integer | `0` | Thinking budget for requests that name none. A request's own value wins. |
-| `thinking-loop-tokens` | entry | integer | `256` | End thinking when one token repeats this many times in a row; `0` turns it off. |
+| `thinking-loop-tokens` | entry | integer | `256` | Minimum repeated tokens for the [thinking loop safeguard](sampling.md#thinking-loops); `0` turns it off. |
 | `thinking-max-codeblocks` | entry | integer | `0` | End thinking once it completes this many fenced code blocks (` ``` `); `0` turns it off (e.g. `6` to `8`). |
 | `answer-room` | entry | `auto` or integer | `auto` | Output tokens kept for closing the thinking and the answer: `auto`, or a fixed number (`0`: none). See [sampling](sampling.md#thinking). |
 | `config` | command line | path | none | The config file. Command line only. |
@@ -200,6 +200,7 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 | `draft-vocab` | engine | file or `none` | the shipped `data/draft-vocab/inkling2-dflash2.txt` | Inkling 2 Mini only. The token list the DFlash 2 drafter scores; `none` scores the whole vocabulary. |
 | `draft-experts` | engine | DeepSeek: 32, 64, 96, 128, or 0; ERNIE-5.5-Flash: 0 to 128 | DeepSeek 32; ERNIE-5.5-Flash sized by the main card's free VRAM | DeepSeek and ERNIE-5.5-Flash. DeepSeek: experts each drafter stage keeps (`0` = all 128). ERNIE-5.5-Flash: hot drafter experts each stage caches on the main card (`0`: none; a larger value is 128; a negative one is the default). |
 | `ds-gpu-single-miss` | engine | boolean | false | DeepSeek only. When exactly one routed expert misses both GPUs and is in pinned RAM, try to fetch it for the main GPU. |
+| `ds-main-promote-misses` | engine | 2 or 3 | 3 | DeepSeek only. Recent misses within 64 tokens required to cache an expert on the main GPU. The second GPU still uses two. |
 | `suffix-draft` | engine | tokens | 3 (`0` = the drafter only) | Every model but GLM. Prompt lookup: fill a window from an earlier repeat of at least N tokens. Its index takes host RAM by `max-context`: 64 MiB per slot at 262,144 tokens. |
 | `mtp-max-t` | engine | integer | 0 (= `spec`) | Flash-Next only. Caps the MTP's own windows. |
 | `mtp-window` | engine | cells | 32768 (`0` = all) | Qwen3.8-Flash-Next and Qwen4-35B-A3B. The MTP drafter attends to the last N cells. |

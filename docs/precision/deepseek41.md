@@ -55,6 +55,9 @@ The peer kernel parity check compares the same expert on both cards; changing pl
 
 ## Prompt path
 
+Use `--prefill-chunk N` (config `engine.prefill-chunk`) to limit a prompt chunk to a power of two from 256 to
+16384 tokens. The default ceiling is 16384. Memory and scheduling can reduce the chunk further.
+
 Prompt chunks run MMQ products (q8_1, int8 mma, fp32 accumulation). Against decode they change numerics:
 
 | Part | Change |

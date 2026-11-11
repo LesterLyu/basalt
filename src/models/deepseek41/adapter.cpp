@@ -23,6 +23,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <vector>
+#include <charconv>
+#include <cstring>
+#include <string_view>
 
 namespace basalt::models::deepseek41 {
 namespace {
@@ -85,6 +88,16 @@ public:
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
         if (row.id == model::Flag::draft_experts) o.draft_experts = (int) value.number;
         else if (row.id == model::Flag::ds_gpu_single_miss) o.gpu_single_miss = true;
+        else if (row.id == model::Flag::prefill_chunk) o.prefill_chunk = (int) value.number;
+        else if (row.id == model::Flag::diag_tier_peer) o.diag_tier_peer = (int) value.number;
+        else if (row.id == model::Flag::diag_tier_timing) o.diag_tier_timing = true;
+        else if (row.id == model::Flag::vision_gpu) o.vision_device = (int) value.number;
+        else if (row.id == model::Flag::ds_main_promote_misses) o.main_promote_misses = value.text[0] - '0';
+        else if (row.id == model::Flag::ds_keep_main_expert_homes) o.keep_main_expert_homes = true;
+        else if (row.id == model::Flag::ds_no_expert_ram_mirrors) {
+            o.keep_main_expert_homes = true;
+            o.exclusive_main_cache = true;
+        }
         else return false;
         return true;
     }
@@ -96,6 +109,11 @@ public:
         if (!ctxp::cache_format(o.kv, fmt)) {
             basalt::log::error("basalt deepseek41", "--kv %s: DeepSeek's caches are fp8 (the default: FP8 window rows, FP4 "
                                "compressed rows and index keys) or fp16", o.kv.c_str());
+            return 2;
+        }
+        if (o.prefill_chunk < prefillp::kMinChunk || o.prefill_chunk > prefillp::kMaxChunk ||
+            (o.prefill_chunk & (o.prefill_chunk - 1)) != 0) {
+            basalt::log::error("basalt deepseek41", "--prefill-chunk: a power of two from 256 through 16384");
             return 2;
         }
         if (o.ple_io != "direct" && o.ple_io != "ram") {

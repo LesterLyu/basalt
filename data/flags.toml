@@ -230,8 +230,27 @@ dmtp-weights.help = "the dmtp drafter's projections: nvfp4 (default) or bf16 (an
 draft-vocab.flag = {value = "FILE", type = "string", models = ["inkling2"]}
 draft-vocab.help = "the token list the DFlash 2 drafter scores (default: the model's list shipped in\ndata/draft-vocab; none = the whole vocabulary)"
 draft-vocab.doc = {type = "file or `none`", default = "the shipped `data/draft-vocab/inkling2-dflash2.txt`", text = "Inkling 2 Mini only. The token list the DFlash 2 drafter scores; `none` scores the whole vocabulary."}
+vision-gpu.flag = {value = "N", type = "int", min = 0, models = ["deepseek41"]}
+vision-gpu.help = "CUDA device for the in-engine DeepSeek image encoder."
+ds-main-promote-misses.flag = {value = "N", type = "choice", choices = ["2", "3"], default = "3", models = ["deepseek41"], error = "--ds-main-promote-misses: expected 2 or 3"}
+ds-main-promote-misses.help = "DeepSeek misses needed to promote an expert to the main GPU."
+ds-main-promote-misses.doc = {type = "2 or 3", default = "3", text = "DeepSeek only. Recent misses within 64 tokens required to cache an expert on the main GPU. The second GPU still uses two."}
+ds-keep-main-expert-homes.flag = {models = ["deepseek41"]}
+ds-keep-main-expert-homes.help = "Keep the main GPU expert homes across prompt reads."
+ds-no-expert-ram-mirrors.flag = {models = ["deepseek41"]}
+ds-no-expert-ram-mirrors.help = "Give the main GPU exclusive expert homes, including in its loanable tier."
+prefill-chunk.flag = {value = "N", type = "int", default = 16384, models = ["deepseek41"]}
+prefill-chunk.help = "Limit the DeepSeek prefill chunk; a smaller chunk is used if memory is tight."
+diag-memory.flag = {}
+diag-memory.help = "Report device memory changes during engine initialization and graph creation."
+diag-tier-timing.flag = {models = ["deepseek41"]}
+diag-tier-timing.help = "Report timings for the DeepSeek expert transfer paths."
+diag-tier-peer.flag = {value = "N", type = "int", default = -1, models = ["deepseek41"]}
+diag-tier-peer.help = "Cap how many experts per layer the helper holds."
+
 ds-gpu-single-miss.flag = {models = ["deepseek41"]}
 ds-gpu-single-miss.help = "Try the main GPU for a lone RAM expert miss (default: CPU)."
+ds-gpu-single-miss.doc = {type = "boolean", default = "false", text = "DeepSeek only. When exactly one routed expert misses both GPUs and is in pinned RAM, try to fetch it for the main GPU."}
 
 draft-experts.flag = {value = "N", type = "int", default = 32, models = ["deepseek41", "ernie55"]}
 draft-experts.help = "a DSpark drafter's experts per stage, by model (docs/configuration): one that keeps\nthe N most routed by the shipped ranking takes 32, 64, 96 or 128 (default {default}; 0 = all);\none that caches hot experts on the main card takes its slots, 0 to 128 (more is 128;\ndefault and any negative N: sized by the card's free VRAM)"
@@ -388,7 +407,6 @@ shared-expert-arena.help = "back the resident arena with one MAP_SHARED file.\nP
 shared-expert-arena.doc = {type = "file path", default = "off", text = "Flash-Next only. One shared file for the resident arena across processes (put it on `/dev/shm`)."}
 full-resident-experts.flag = {models = ["qwen4exp"]}
 full-resident-experts.help = "keep all experts in the resident RAM arena, including GPU copies"
-full-resident-experts.doc = {type = "switch", text = "Keep the entire expert arena resident in RAM. The RAM guard still applies."}
 resident-cpu-experts.flag = {models = ["qwen4exp"]}
 resident-cpu-experts.help = "with mmap and a static profile, keep the experts the GPU cache does not\nhold resident in ordinary RAM (and the prompt path's lend region as far as\nRAM allows); adaptive swaps exchange them, so none is read from the file again."
 resident-cpu-experts.doc = {type = "switch", default = "off (implied by `resident-experts`)", text = "Flash-Next only. With `mmap-experts`: keep RAM-resident experts in ordinary RAM."}
@@ -477,9 +495,8 @@ vision-exe.flag = {value = "PATH", scope = "entry"}
 vision-exe.help = "custom path to the basalt-vision executable for a sidecar --vision (cpu or a GPU number); default: basalt-vision beside the engine binary"
 vision-exe.doc = {type = "path", default = "none", text = "The sidecar encoder executable of a GPU-number or `cpu` `vision`. Default: `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary."}
 
-vision-max-tokens.flag = {value = "N", type = "int", scope = "entry"}
+vision-max-tokens.flag = {value = "N", type = "int", scope = "server"}
 vision-max-tokens.help = "maximum visual tokens per image with GPU-numbered or cpu vision (at least 8; default 4096)"
-vision-max-tokens.doc = {type = "integer", default = "4096", text = "Maximum visual tokens per image for GPU-number or CPU sidecar vision."}
 media-cache.flag = {action = "switch", scope = "entry"}
 media-cache.help = "reuse in-memory image embeddings with --vision dynamic when the engine supports it"
 media-cache.doc = {type = "switch", default = "off", text = "With `vision` `dynamic`: an image seen before is sent to the engine as the embeddings it still holds, not encoded again, when the engine supports it."}
@@ -649,8 +666,8 @@ reasoning-budget-tokens.flag = {value = "N", type = "budget", scope = "entry"}
 reasoning-budget-tokens.help = "default thinking budget for requests that leave reasoning_budget_tokens out (0 = none): at the budget the thinking is closed and the answer starts, so set it below the request's max_tokens"
 reasoning-budget-tokens.doc = {type = "integer", default = "`0`", text = "Thinking budget for requests that name none. A request's own value wins."}
 thinking-loop-tokens.flag = {value = "N", type = "budget", default = 256, scope = "entry"}
-thinking-loop-tokens.help = "end the thinking and let the model answer when it repeats one token this many times in a row inside the thinking (0 = never)"
-thinking-loop-tokens.doc = {type = "integer", default = "`256`", text = "End thinking when one token repeats this many times in a row; `0` turns it off."}
+thinking-loop-tokens.help = "minimum repeated tokens for the thinking loop safeguard (0 = off): end a single-token loop, or remind the model once for a repeating sequence before ending the thinking"
+thinking-loop-tokens.doc = {type = "integer", default = "`256`", text = "Minimum repeated tokens for the [thinking loop safeguard](sampling.md#thinking-loops); `0` turns it off."}
 thinking-max-codeblocks.flag = {value = "N", type = "budget", default = 0, scope = "entry"}
 thinking-max-codeblocks.help = "end the thinking and let the model answer once it completes N fenced code blocks inside the thinking (0 = off; e.g. 6-8 stops runaway draft-rewrite loops)"
 thinking-max-codeblocks.doc = {type = "integer", default = "`0`", text = "End thinking once it completes this many fenced code blocks (` ``` `); `0` turns it off (e.g. `6` to `8`)."}

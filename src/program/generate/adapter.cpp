@@ -426,9 +426,11 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.diag_tier_ram = o.diag_tier_ram;
         lreq.diag_tier_vram = o.diag_tier_vram;
         lreq.gpus = o.gpus;
+        lreq.diag_tier_peer = o.diag_tier_peer;
         lreq.max_context = o.max_context;
         lreq.sessions = std::max(o.batch, 1);
         lreq.vision = o.vision;
+        lreq.vision_device = o.vision_device;
         lreq.expert_profile = o.expert_profile;
         const std::string key = profile_key(model_file.meta());
         {   // what the engine ships for this pack must be there; --expert-profile stands in for the main one
@@ -458,10 +460,15 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.drafter_device = o.drafter_device;
         lreq.profile_dir = basalt::platform::install_root() + "/data/profiles";
         lreq.draft_experts = o.draft_experts;
+        lreq.prefill_chunk = o.prefill_chunk;
         lreq.gpu_single_miss = o.gpu_single_miss;
+        lreq.keep_main_expert_homes = o.keep_main_expert_homes;
+        lreq.exclusive_main_cache = o.exclusive_main_cache;
+        lreq.main_promote_misses = o.main_promote_misses;
         lreq.diag_tier_frozen = o.diag_tier_frozen;
         lreq.kv = o.kv;
         lreq.ple_io = o.ple_io;
+        lreq.diag_tier_timing = o.diag_tier_timing;
         lreq.rope = o.rope;
         lreq.route = o.route;
         lreq.kv_resident = o.kv_resident;
