@@ -103,7 +103,16 @@ bool query_host_pin_budget(uint64_t& limit, std::string& why, bool current_only)
                 return true;
             }
         }
-        const bool shared_mapping = !current_only && devices.size() > 1;
+        size_t wddm = 0;
+        for (int d : devices) {
+            int tcc = 0;
+            if (cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, d) != cudaSuccess) {
+                (void) cudaGetLastError();
+                tcc = 0;
+            }
+            if (!tcc) ++wddm;
+        }
+        const bool shared_mapping = !current_only && wddm > 1;
         bool known = false;
         for (size_t i = 0; i < devices.size(); ++i) {
             if (!valid[i]) continue;

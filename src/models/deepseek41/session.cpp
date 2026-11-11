@@ -1426,8 +1426,9 @@ private:
         // a short read keeps its reusable 1024-token workspace when the tiers leave room for it; when they do not,
         // plan for its own size: the chunk this prompt needs may be smaller and still fit beside them, so the run
         // reads it without lending the VRAM expert tier
-        int plan_t = beside ? prefillp::kShortChunk : tokens;   // the token count the standing plan was made for
-        const uint64_t budget = short_prompt_ ? free_b : free_b + loanable;
+        const bool slabs = tiers[0] && tiers[0]->malloc_slab_backed();
+        int plan_t = beside && !slabs ? prefillp::kShortChunk : tokens;   // the token count the standing plan was made for
+        const uint64_t budget = beside && !slabs ? free_b : free_b + loanable;
         prefillp::Fit fit = prefillp::plan_chunk(d, budget, margin, plan_t, m_.tiers().prefill_chunk);
         if (beside && !fit.chunk && tokens < plan_t) {
             plan_t = tokens;
@@ -1438,36 +1439,39 @@ private:
             return false;
         }
         for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap /= 2) {
-            std::string e;
-            if (!beside) {
-                const uint64_t need = prefillp::chunk_bytes(d, cap, plan_t) + margin;
-                bool available = true;
-                for (int c = 0; c < nc_; ++c) {
-                    core::OnDevice on(m_.card_device(c));
-                    uint64_t free = 0;
-                    if (core::device_memory(m_.card_device(c), free, total_b, e) && free >= need) continue;
-                    auto* tier = tiers[c];
-                    if (!tier || !tier->lend(need - tier->free_floor())) available = false;
+            for (uint64_t extra = 0; extra <= (512ull << 20); extra += 64ull << 20) {
+                std::string e;
+                if (!beside || slabs) {
+                    const uint64_t need = prefillp::chunk_bytes(d, cap, plan_t) + margin + extra;
+                    bool available = true;
+                    for (int c = 0; c < nc_; ++c) {
+                        core::OnDevice on(m_.card_device(c));
+                        uint64_t free = 0;
+                        if (core::device_memory(m_.card_device(c), free, total_b, e) && free >= need) continue;
+                        auto* tier = tiers[c];
+                        if (!tier || !tier->lend(need > tier->free_floor() ? need - tier->free_floor() : 0)) available = false;
+                    }
+                    if (!available) break;
                 }
-                if (!available) continue;
+                LayerOps* ops_a[2] = {op_[0].get(), op_[1].get()};
+                void* sts[2] = {stream_on(0), stream_on(head_)};
+                prefill_ = split_ ? make_prefill(m_, ops_a, sts, cap, e) : make_prefill(m_, *op_[0], stream_on(0), cap, e);
+                const uint64_t after = prefillp::chunk_bytes(d, cap, plan_t) - prefillp::workspace_bytes(d, cap) + margin;
+                bool fits = prefill_ != nullptr;
+                for (int c = 0; fits && c < nc_; ++c) {
+                    uint64_t f = 0;
+                    std::string w;
+                    fits = core::device_memory(m_.card_device(c), f, total_b, w) && f >= after;
+                }
+                if (fits) {
+                    cudaGetLastError();   // a larger size that did not fit left its error behind
+                    return true;
+                }
+                prefill_.reset();
+                if (!e.empty()) err = e;
+                (void) cudaGetLastError();
+                if (!slabs) break;
             }
-            LayerOps* ops_a[2] = {op_[0].get(), op_[1].get()};
-            void* sts[2] = {stream_on(0), stream_on(head_)};
-            prefill_ = split_ ? make_prefill(m_, ops_a, sts, cap, e) : make_prefill(m_, *op_[0], stream_on(0), cap, e);
-            const uint64_t after = prefillp::chunk_bytes(d, cap, plan_t) - prefillp::workspace_bytes(d, cap) + margin;
-            bool fits = prefill_ != nullptr;
-            for (int c = 0; fits && c < nc_; ++c) {
-                uint64_t f = 0;
-                std::string w;
-                fits = core::device_memory(m_.card_device(c), f, total_b, w) && f >= after;
-            }
-            if (fits) {
-                cudaGetLastError();   // a larger size that did not fit left its error behind
-                if (short_prompt_) holder = this;
-                return true;
-            }
-            prefill_.reset();
-            if (!e.empty()) err = e;
         }
         if (err.empty()) err = "deepseek41: not enough free device memory for the prompt workspaces";
         return false;
@@ -1555,10 +1559,11 @@ private:
         std::string e;
         core::ExpertTier* t = ops_->expert_tier(e);
         if (!t) return;
-        if (short_prompt_) {
+        if (short_prompt_ && !t->malloc_slab_backed()) {
             if (prefill_) prefill_->close_split_shares();
             return;
         }
+        short_prompt_ = false;
         for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
         prefill_.reset();
         for (int c = 0; c < nc_; ++c) {

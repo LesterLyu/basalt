@@ -235,6 +235,10 @@ public:
     void lend_all();
     bool reclaim(std::string& err, bool restore = false);
     /// Whether lend() can give up part of the base arena (ExpertTierSpec::lend_segment, copies, a segmented arena).
+    uint64_t loanable_bytes() const {
+        return ext_.mapped_bytes() + (homes_.main == 0 ? cache_.mapped_bytes() : 0);
+    }
+    bool malloc_slab_backed() const { return cache_.malloc_slab_backed(); }
     bool partial_lend() const { return !live_.empty(); }
     /// Leaves `bytes` device bytes free above the floor by giving up the fewest slots: the ones beside the base arena,
     /// then each layer's last base slots in proportion to its share (the arena's tail holds every layer's last ones).
@@ -250,9 +254,6 @@ public:
     /// The bytes beyond `free_bytes` (the card's free memory) that the slots a shrink, a lend or a cache's grow closed
     /// need to open again (reclaim, then grow) above the floor; 0 when every planned slot is open.
     uint64_t closed_wanted(uint64_t free_bytes) const;
-    uint64_t loanable_bytes() const {
-        return (partial_lend() && cache_.valid() ? (uint64_t) cache_.mapped_bytes() : 0) + (uint64_t) ext_.bytes();
-    }
     uint64_t free_floor() const { return free_floor_; }
     /// --diag-tier-frozen: the start's placement holds, so a cache that grows never takes the tier's slots.
     bool frozen() const { return s_.diag_tier_frozen; }
