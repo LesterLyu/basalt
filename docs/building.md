@@ -76,3 +76,6 @@ the target's own exit status, so the gate reads the error count the sanitizer pr
 over-read and still exits 0 is not a pass.
 
 `basalt-bench` reads its prompts from `data/bench` (run from the repository root, or pass `--fixtures DIR`).
+
+Manual microbenches: `avx_bench` compares CPU expert kernels; [transfer_bench](transfer-bench.md) checks RAM/GPU and
+multi-GPU transfers without loading a model.
