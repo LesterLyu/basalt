@@ -385,3 +385,13 @@ endif()
 # and writes real VRAM, so a machine without a device fails this test rather than skipping it silently -
 # which is correct: an engine that targets one GPU should not report a pass for having no GPU.
 basalt_gpu_test(NAME cuda_device_selftest COMMAND basalt-device --selftest)
+
+if(TARGET CUDA::cuda_driver)
+  # Manual transfer microbench: no model, kernels or AVX-512 requirement.
+  add_executable(transfer_bench tests/core/transfer_bench.cpp)
+  target_link_libraries(transfer_bench PRIVATE core CUDA::cuda_driver Threads::Threads)
+  target_compile_definitions(transfer_bench PRIVATE
+    TRANSFER_BENCH_SYSTEM="${CMAKE_SYSTEM_NAME}"
+    TRANSFER_BENCH_COMPILER="${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}")
+  basalt_embed_manifest(transfer_bench)
+endif()
