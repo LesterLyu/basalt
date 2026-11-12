@@ -107,6 +107,7 @@ public:
             const Card& cd = cd_[c];
             usage.device(dev_[c], "long_prefill", cd.allocated_bytes + cd.stage_raw_bytes);
             if (cd.ffn) cd.ffn->memory_usage(usage);
+            if (op_[c]) op_[c]->batch_memory_usage(usage);
         }
     }
     bool init(std::string& err) {
