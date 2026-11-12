@@ -341,7 +341,7 @@ class ServiceCore:
         self.reasoning_budget_tokens = 0                 # default thinking budget (0: none)
         self.answer_room: str | int = "auto"             # answer reserve when thinking: "auto" or a fixed token count (0: none)
         self.reasoning_effort: str | None = None         # effort for a request that names none (None: the template's)
-        self.thinking_loop_tokens = 256                  # one token repeated this often in the thinking ends it (0: off)
+        self.thinking_loop_tokens = 256                  # minimum repeated tokens inside thinking (0: off)
         self.thinking_max_codeblocks = 0                 # complete ``` code blocks in thinking before ending it (0: off)
         self.force_call_on_reopen = False                # tools offered, no call or answer yet, and the model opens a second thinking block: close it and force a call
         self.anthropic_think_unasked = True               # "anthropic_thinking": "on_request" -> False
