@@ -184,6 +184,7 @@ model::Result Session::copy_logits(int row, float* out) {
 
 // How the next pick is drawn: the shared sampler when the request samples, biases or penalizes, else the argmax.
 bool Session::prepare_draw(const model::DecodeRequest& r, std::string& err) {
+    core::MemoryAuditScope memory_audit("request-sampler", stream_);
     history_len_ = 0;
     draw_kernel_ = false;
     if (r.sampling != nullptr) {

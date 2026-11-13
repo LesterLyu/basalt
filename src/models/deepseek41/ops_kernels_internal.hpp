@@ -124,6 +124,7 @@ struct CardScratch {
     uint32_t *h_join = nullptr, *d_join = nullptr;   // the word a layer's weighted sum waits for (mapped)
     uint32_t join_seq = 0;                           // the value it was last armed with
     bool ids_read = false;                           // a layer took the mapped ids and has not cleared them yet
+    bool expert_graph_direct = false;
     std::vector<cudaGraphExec_t> share_g;            // [layer * (kMaxK + 1) + experts on the card]
     ~CardScratch() {
         core::OnDevice here(dev);

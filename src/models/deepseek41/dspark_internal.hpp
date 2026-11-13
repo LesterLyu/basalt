@@ -7,6 +7,8 @@
 
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/memory_audit.hpp"
+#include "models/deepseek41/decode_graph.hpp"
 #include "models/deepseek41/dspark.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
@@ -184,28 +186,14 @@ struct DsparkDrafter::Impl {
     void run_head_batch(int S, int n, bool draw_stochastic);
 
     // Captures `body` into `exec` once, then launches the instance.
+    bool draft_graph_direct_ = false;
+
     template <class F>
     bool launch(cudaGraphExec_t& exec, F&& body, std::string& err) {
-        if (!exec) {
-            if (cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
-                err = "dspark: cannot begin a graph capture";
-                return false;
-            }
+        return launch_decode_graph(exec, draft_graph_direct_, st, 0, "draft-graph", [&]() {
             body();
-            cudaGraph_t g = nullptr;
-            const cudaError_t ce = cudaStreamEndCapture(st, &g);
-            const cudaError_t ci = ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&exec, g, 0) : ce;
-            if (g) cudaGraphDestroy(g);
-            if (ci != cudaSuccess) {
-                err = std::string("dspark: graph capture: ") + cudaGetErrorString(ci);
-                return false;
-            }
-        }
-        if (cudaGraphLaunch(exec, st) != cudaSuccess) {
-            err = "dspark: graph launch failed";
-            return false;
-        }
-        return true;
+            return true;
+        }, err);
     }
 };
 

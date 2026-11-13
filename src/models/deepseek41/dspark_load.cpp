@@ -91,6 +91,7 @@ bool DsparkDrafter::Impl::upload(const void* src, size_t bytes, void** dst, size
 }
 
 bool DsparkDrafter::Impl::load(const core::FileRange& section, const std::string& ranking, int keep, std::string& err) {
+    core::MemoryAuditScope memory_audit("draft-load");
     size_t free0 = 0, free1 = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free0, &total_b);
     const bool ok = read(section, ranking, keep, err);

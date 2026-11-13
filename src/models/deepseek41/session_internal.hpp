@@ -4,6 +4,9 @@
 // collapse, router, routed and shared experts, expansion. Prefill runs the same path token by token.
 #pragma once
 
+#include "basalt/core/memory_audit.hpp"
+#include "models/deepseek41/decode_graph.hpp"
+
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/device.hpp"
@@ -310,24 +313,12 @@ private:
     bool enqueue_tail(int il, int64_t pos, void* st, int T = 1);
 
     // Captures `body` once into a graph and launches it; later calls launch the instance.
+    bool decode_graph_direct_ = false;
+
     template <class F>
     bool run_graph(cudaGraphExec_t& exec, F&& body) {
-        if (!exec) {
-            if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed) != cudaSuccess)
-                return fail("cannot begin a graph capture");
-            const bool ok = body();
-            cudaGraph_t g = nullptr;
-            const cudaError_t ce = cudaStreamEndCapture(stream_, &g);
-            if (!ok || ce != cudaSuccess) {
-                if (g) cudaGraphDestroy(g);
-                return ok ? fail(std::string("graph capture: ") + cudaGetErrorString(ce)) : false;
-            }
-            const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority);
-            cudaGraphDestroy(g);
-            if (ci != cudaSuccess) return fail(std::string("graph instantiate: ") + cudaGetErrorString(ci));
-        }
-        DS_CUDA(core::window_sync::timed_graph_launch(exec, stream_));
-        return true;
+        return launch_decode_graph(exec, decode_graph_direct_, stream_, cudaGraphInstantiateFlagUseNodePriority,
+                                   "decode-graph", body, err_);
     }
 
     int graph_row(int T) const { return T - 1; }
