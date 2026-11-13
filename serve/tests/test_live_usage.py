@@ -162,7 +162,9 @@ class LiveRate(unittest.TestCase):
         import queue
         from types import SimpleNamespace
         engine = ProcessEngine.__new__(ProcessEngine)
-        engine.proc = SimpleNamespace(stdin=io.StringIO(), poll=lambda: None)   # alive() asks it
+        engine.proc = SimpleNamespace(pid=os.getpid(), stdin=io.StringIO(), poll=lambda: None)
+        engine.wlock = threading.Lock()
+        engine.silence_s = 0
         engine.lines = queue.Queue()
         engine.can_stop = False
         engine.max_context = 262144
