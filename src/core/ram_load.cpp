@@ -359,7 +359,7 @@ RamAllocation& RamAllocation::operator=(RamAllocation&& other) noexcept {
     data_ = std::exchange(other.data_, nullptr);
     bytes_ = std::exchange(other.bytes_, 0);
     capacity_ = std::exchange(other.capacity_, 0);
-    allocation_pinned_ = std::exchange(other.allocation_pinned_, false);
+    mapping_ = std::exchange(other.mapping_, {});
     return *this;
 }
 
@@ -368,15 +368,16 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge) {
     if (!bytes) return true;
     if (bytes > SIZE_MAX - ((2ull << 20) - 1)) return false;
     if constexpr (platform::kPreferHostVmm) {
-        if (pin) {
+        if (pin && !vmm::tcc_mode()) {
             uint64_t budget = 0;
             std::string why;
             // Skip host VMM upfront when the span exceeds the current adapter's non-local budget,
             // falling straight through to ordinary memory and bounded registration.
             if (!query_host_pin_budget(budget, why, /*current_only=*/true) || bytes <= budget)
-                data_ = vmm::alloc_host(bytes, capacity_, vmm::HostBacking::Bounded);
+                mapping_ = vmm::alloc_host(bytes, vmm::HostBacking::Bounded);
         }
-        allocation_pinned_ = data_ != nullptr;
+        data_ = mapping_.host;
+        capacity_ = mapping_.bytes;
     }
     if (!data_) {
         data_ = alloc_ram(bytes, huge);
@@ -388,11 +389,11 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge) {
 }
 
 void RamAllocation::reset() {
-    if (allocation_pinned_) vmm::free_host(data_, capacity_, vmm::HostBacking::Bounded);
+    if (allocation_pinned()) vmm::free_host(mapping_);
     else platform::free_aligned(data_);
     data_ = nullptr;
     bytes_ = capacity_ = 0;
-    allocation_pinned_ = false;
+    mapping_ = {};
 }
 
 RamPin pin_ram(const RamAllocation& allocation, const std::vector<uint64_t>& bounds, bool mapped,
@@ -403,7 +404,7 @@ RamPin pin_ram(const RamAllocation& allocation, const std::vector<uint64_t>& bou
         RamPin p;
         p.registered_bytes = allocation.capacity();
         p.allocation_backed = true;
-        if (device) *device = allocation.data();
+        if (device) *device = allocation.device_data();
         return p;
     }
     return pin_ram(allocation.data(), allocation.capacity(), allocation.bytes(), bounds, mapped, device);
