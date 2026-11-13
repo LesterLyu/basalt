@@ -17,6 +17,8 @@
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "models/deepseek41/attn_batch.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "models/deepseek41/decode_graph.hpp"
+#include "basalt/core/elastic_array.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
@@ -145,6 +147,7 @@ struct CardScratch {
     uint32_t *h_join = nullptr, *d_join = nullptr;   // the word a layer's weighted sum waits for (mapped)
     uint32_t join_seq = 0;                           // the value it was last armed with
     bool ids_read = false;                           // a layer took the mapped ids and has not cleared them yet
+    bool share_graph_direct = false;
     std::vector<cudaGraphExec_t> share_g;            // [layer * (kMaxK + 1) + experts on the card]
     ~CardScratch() {
         core::OnDevice here(dev);
@@ -1562,26 +1565,8 @@ public:
             };
             if (shared_out && nhits) {
                 cudaGraphExec_t& exec = sc_->share_g[(size_t) il * (kMaxK + 1) + (size_t) nhits];
-                if (!exec) {
-                    core::MemoryAuditScope memory_audit("expert-graph", st);
-                    cudaGraph_t g = nullptr;
-                    if (cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
-                        err = "deepseek41: cannot capture a layer's experts";
-                        return false;
-                    }
-                    gpu_share();
-                    const cudaError_t ce = cudaStreamEndCapture(st, &g);
-                    const cudaError_t ci = ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&exec, g, 0) : ce;
-                    if (g) cudaGraphDestroy(g);
-                    if (ci != cudaSuccess) {
-                        err = std::string("deepseek41: capturing a layer's experts: ") + cudaGetErrorString(ci);
-                        return false;
-                    }
-                }
-                if (core::window_sync::timed_graph_launch(exec, st) != cudaSuccess) {
-                    err = "deepseek41: launching a layer's experts failed";
-                    return false;
-                }
+                if (!launch_decode_graph(exec, sc_->share_graph_direct, st, 0, "expert-graph",
+                                         [&] { gpu_share(); return true; }, err)) return false;
             } else if (!shared_out && nhits) {
                 gpu_share();
             }

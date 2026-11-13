@@ -23,6 +23,7 @@
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "models/deepseek41/attn_batch.hpp"
 #include "models/deepseek41/context_policy.hpp"
+#include "models/deepseek41/decode_graph.hpp"
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
 #include "models/deepseek41/layer_ops.hpp"
@@ -2006,23 +2007,8 @@ private:
     // Captures `body` once into a graph and launches it; later calls launch the instance.
     template <class F>
     bool run_graph(cudaGraphExec_t& exec, F&& body) {
-        core::MemoryAuditScope memory_audit(exec ? nullptr : "decode-graph", stream_);
-        if (!exec) {
-            if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed) != cudaSuccess)
-                return fail("cannot begin a graph capture");
-            const bool ok = body();
-            cudaGraph_t g = nullptr;
-            const cudaError_t ce = cudaStreamEndCapture(stream_, &g);
-            if (!ok || ce != cudaSuccess) {
-                if (g) cudaGraphDestroy(g);
-                return ok ? fail(std::string("graph capture: ") + cudaGetErrorString(ce)) : false;
-            }
-            const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority);
-            cudaGraphDestroy(g);
-            if (ci != cudaSuccess) return fail(std::string("graph instantiate: ") + cudaGetErrorString(ci));
-        }
-        DS_CUDA(core::window_sync::timed_graph_launch(exec, stream_));
-        return true;
+        return launch_decode_graph(exec, decode_graph_direct_, stream_, cudaGraphInstantiateFlagUseNodePriority,
+                                   "decode-graph", body, err_);
     }
 
     int graph_row(int T) const { return T - 1; }
@@ -2761,6 +2747,7 @@ private:
     const Geometry& g_;
     std::vector<cudaGraphExec_t> head_g_, tail_g_;
     core::ExpertTier* lossy_ = nullptr;   ///< in a decode window with --route-tail-skip / --route-prior on: the tier
+    bool decode_graph_direct_ = false;
     static constexpr int kHistoryCap = 4096;
     struct DrawnPack {
         int32_t ids[kDsparkBlock];
