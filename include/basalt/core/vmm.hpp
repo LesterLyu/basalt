@@ -32,17 +32,30 @@ template <class F> bool driver_entry(const char* name, F& f) {
 
 /// Whether the current device supports virtual memory management (and the driver entry points were found).
 bool supported();
+/// Whether the current CUDA device runs in TCC driver mode.
+bool tcc_mode();
+#ifdef _WIN32
+/// TCC can advertise VMM even when the driver rejects device backing.
+bool can_map_device_memory();
+#endif
 /// The allocation granularity of the current device (every size and offset below is a multiple of it); 0 on failure.
 uint64_t granularity();
 /// The minimum host allocation granularity on the current device, or 0 without host VMM.
 uint64_t host_granularity();
 /// Whether GPU `dev` can be given access to host VMM memory.
 bool host_mappable(int dev);
-/// CUDA-pinned system memory accessible to the CPU, the current GPU and every other GPU host_mappable names (a layer
-/// split's later stages read the RAM copy's device aliases on their own cards).  Returns the padded mapping size for
-/// free_host; no portable registration is involved.
-uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped);
-void free_host(uint8_t* ptr, uint64_t mapped);
+/// Bounded backing lets a large arena exceed the driver's single-allocation allowance.
+enum class HostBacking { Whole, Bounded };
+struct HostMapping {
+    uint8_t* host = nullptr;    ///< CPU alias, contiguous across all pieces
+    uint8_t* device = nullptr;  ///< reserved CUDA VA, also used to unmap the pieces
+    uint64_t bytes = 0;
+    uint64_t stride = 0;        ///< size of one physical backing allocation
+};
+/// Map CUDA-pinned system RAM into the current GPU and, by default, compatible visible GPUs.
+/// An empty mapping leaves the caller free to use ordinary RAM registration.
+HostMapping alloc_host(uint64_t bytes, HostBacking backing = HostBacking::Whole, bool map_peers = true);
+void free_host(HostMapping mapping);
 /// Reserves `bytes` of address space (a multiple of the granularity); null on failure.
 uint8_t* reserve(uint64_t bytes);
 bool release_range(uint8_t* va, uint64_t bytes);

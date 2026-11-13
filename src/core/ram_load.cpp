@@ -87,7 +87,16 @@ bool query_host_pin_budget(uint64_t& limit, std::string& why, bool current_only)
                 return true;
             }
         }
-        const bool shared_mapping = !current_only && devices.size() > 1;
+        size_t wddm = 0;
+        for (int d : devices) {
+            int tcc = 0;
+            if (cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, d) != cudaSuccess) {
+                (void) cudaGetLastError();
+                tcc = 0;
+            }
+            if (!tcc) ++wddm;
+        }
+        const bool shared_mapping = !current_only && wddm > 1;
         bool known = false;
         for (size_t i = 0; i < devices.size(); ++i) {
             if (!valid[i]) continue;
@@ -355,7 +364,7 @@ RamAllocation& RamAllocation::operator=(RamAllocation&& other) noexcept {
     data_ = std::exchange(other.data_, nullptr);
     bytes_ = std::exchange(other.bytes_, 0);
     capacity_ = std::exchange(other.capacity_, 0);
-    allocation_pinned_ = std::exchange(other.allocation_pinned_, false);
+    mapping_ = std::exchange(other.mapping_, {});
     return *this;
 }
 
@@ -364,7 +373,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge) {
     if (!bytes) return true;
     if (bytes > SIZE_MAX - ((2ull << 20) - 1)) return false;
     if constexpr (platform::kPreferHostVmm) {
-        if (pin) {
+        if (pin && !vmm::tcc_mode()) {
             std::lock_guard<std::mutex> lk(g_host_vmm_mu);
             uint64_t budget = 0;
             std::string why;
@@ -384,9 +393,10 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge) {
             // Track cumulative host-VMM allocations against the WDDM cap so multi-layer loops cannot
             // overshoot shared-memory commit when DXGI CurrentUsage lags allocation.
             if (!known || bytes <= remaining) {
-                data_ = vmm::alloc_host(bytes, capacity_);
+                mapping_ = vmm::alloc_host(bytes, vmm::HostBacking::Bounded);
+                data_ = mapping_.host;
+                capacity_ = mapping_.bytes;
                 if (data_ != nullptr) {
-                    allocation_pinned_ = true;
                     g_host_vmm_pinned += capacity_;
                 }
             }
@@ -402,8 +412,8 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge) {
 }
 
 void RamAllocation::reset() {
-    if (allocation_pinned_) {
-        vmm::free_host(data_, capacity_);
+    if (allocation_pinned()) {
+        vmm::free_host(mapping_);
         std::lock_guard<std::mutex> lk(g_host_vmm_mu);
         g_host_vmm_pinned = g_host_vmm_pinned > capacity_ ? g_host_vmm_pinned - capacity_ : 0;
         if (g_host_vmm_pinned == 0) {
@@ -415,7 +425,7 @@ void RamAllocation::reset() {
     }
     data_ = nullptr;
     bytes_ = capacity_ = 0;
-    allocation_pinned_ = false;
+    mapping_ = {};
 }
 
 RamPin pin_ram(const RamAllocation& allocation, const std::vector<uint64_t>& bounds, bool mapped,
@@ -426,7 +436,7 @@ RamPin pin_ram(const RamAllocation& allocation, const std::vector<uint64_t>& bou
         RamPin p;
         p.registered_bytes = allocation.capacity();
         p.allocation_backed = true;
-        if (device) *device = allocation.data();
+        if (device) *device = allocation.device_data();
         return p;
     }
     return pin_ram(allocation.data(), allocation.capacity(), allocation.bytes(), bounds, mapped, device);
