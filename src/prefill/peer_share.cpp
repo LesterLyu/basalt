@@ -17,7 +17,10 @@
 #include "basalt/prefill/peer_share.hpp"
 
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/memory_usage.hpp"
+#include "basalt/core/memory_audit.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/log.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 
 #include <cuda_runtime.h>
@@ -56,6 +59,7 @@ struct PeerShare::Impl {
     int main = -1, peer = -1;
     Dims d;
     std::vector<void*> dev_peer, host;
+    uint64_t peer_allocated = 0, main_allocated = 0;
     // main card
     cudaStream_t s_main = nullptr, s_rows = nullptr;
     cudaEvent_t ev_x = nullptr, ev_xq = nullptr, ev_end = nullptr, ev_rows[kMaxBufs] = {};
@@ -173,7 +177,7 @@ struct PeerShare::Impl {
         ctx->run(p, ps);
         L.act(gu, h, l, ps);
         mmq::quantize(h, nullptr, hq, L.d_type, d.n_ff, d.n_ff, l.rows, ps);
-        cudaStreamWaitEvent(ps, ev_out[b], 0);   // the last rows out of this buffer have left
+        cudaStreamWaitEvent(ps, d.direct ? ev_rows[b] : ev_out[b], 0);   // the last rows out of this buffer have left
         mmq::Product q = p;
         q.w = l.stage + L.down_off + L.d_stride * (size_t) l.q0;
         q.type = L.d_type;
@@ -244,12 +248,13 @@ PeerShare::~PeerShare() = default;
 template <class Peer, class Host>
 static void layout(const PeerShare::Dims& d, Peer&& peer, Host&& host) {
     const int64_t R = d.launch_rows, G = max_launches(d);
-    host(d.act_bytes);                                               // hxq
+    if (d.direct) peer(d.act_bytes);
+    else host(d.act_bytes);                                          // hxq
     for (int b = 0; b < d.stage_bufs; ++b) peer(d.group_bytes);     // stage
     for (int b = 0; b < d.bufs; ++b) {
         peer(mmq::q8_bytes(R, d.n_embd));                            // xq
         peer((size_t) R * (size_t) d.n_embd * 4);                    // out
-        host((size_t) R * (size_t) d.n_embd * 4);                    // hrows
+        if (!d.direct) host((size_t) R * (size_t) d.n_embd * 4);     // hrows
     }
     peer((size_t) R * (size_t) d.n_ff * 2 * 4);                      // gu
     peer((size_t) R * (size_t) d.n_ff * 4);                          // h
@@ -287,9 +292,15 @@ bool PeerShare::open(int main_device, int peer_device, const Dims& d, std::strin
     {
         m->peer = peer_device;
         const core::OnDevice od(peer_device);
+        core::MemoryAuditScope audit("peer-prefill");
         layout(d, [&](size_t b) {
             void* p = nullptr;
-            if (ok && cudaMalloc(&p, b) == cudaSuccess) pv.push_back(p), m->dev_peer.push_back(p);
+            if (ok && cudaMalloc(&p, b) == cudaSuccess) {
+                pv.push_back(p);
+                m->dev_peer.push_back(p);
+                m->peer_allocated += b;
+                audit.requested(b);
+            }
             else ok = false;
         }, [](size_t) {});
         ok = ok && cudaStreamCreateWithFlags(&m->s_stage, cudaStreamNonBlocking) == cudaSuccess &&
@@ -301,6 +312,7 @@ bool PeerShare::open(int main_device, int peer_device, const Dims& d, std::strin
                 ok = ok && cudaEventCreateWithFlags(e, cudaEventDisableTiming) == cudaSuccess;
         if (ok) {
             size_t i = 0;
+            if (d.direct) m->hxq = pv[i++];
             for (int b = 0; b < d.stage_bufs; ++b) m->stage[b] = (uint8_t*) pv[i++];
             for (int b = 0; b < d.bufs; ++b) {
                 m->xq[b] = pv[i++];
@@ -320,6 +332,7 @@ bool PeerShare::open(int main_device, int peer_device, const Dims& d, std::strin
     {
         m->main = main_device;
         const core::OnDevice od(main_device);
+        core::MemoryAuditScope audit("peer-quantization");
         int lo = 0, hi = 0;
         cudaDeviceGetStreamPriorityRange(&lo, &hi);
         ok = ok && cudaStreamCreateWithFlags(&m->s_main, cudaStreamNonBlocking) == cudaSuccess &&
@@ -329,6 +342,10 @@ bool PeerShare::open(int main_device, int peer_device, const Dims& d, std::strin
              cudaEventCreateWithFlags(&m->ev_end, cudaEventDisableTiming) == cudaSuccess;
         for (int b = 0; ok && b < kMaxBufs; ++b) ok = cudaEventCreateWithFlags(&m->ev_rows[b], cudaEventDisableTiming) == cudaSuccess;
         ok = ok && cudaMalloc(&m->dxq, mmq::q8_bytes(kQuantRows, d.n_embd)) == cudaSuccess;
+        if (m->dxq) {
+            m->main_allocated = mmq::q8_bytes(kQuantRows, d.n_embd);
+            audit.requested(m->main_allocated);
+        }
         layout(d, [](size_t) {}, [&](size_t b) {
             void* p = nullptr;
             if (ok && cudaHostAlloc(&p, b, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess)
@@ -337,8 +354,10 @@ bool PeerShare::open(int main_device, int peer_device, const Dims& d, std::strin
         });
         if (ok) {
             size_t i = 0;
-            m->hxq = hv[i++];
-            for (int b = 0; b < d.bufs; ++b) m->hrows[b] = (float*) hv[i++];
+            if (!d.direct) {
+                m->hxq = hv[i++];
+                for (int b = 0; b < d.bufs; ++b) m->hrows[b] = (float*) hv[i++];
+            }
             for (int s = 0; s < 2; ++s) {
                 m->tok_h[s] = (int32_t*) hv[i++];
                 m->bounds_h[s] = (int32_t*) hv[i++];
@@ -354,6 +373,13 @@ bool PeerShare::open(int main_device, int peer_device, const Dims& d, std::strin
     m->worker = std::thread([w] { w->work(); });
     m_ = std::move(m);
     return true;
+}
+
+void PeerShare::memory_usage(core::MemoryUsage& usage) const {
+    if (!m_ || !usage.claim(this)) return;
+    usage.device(m_->main, "long_prefill", m_->main_allocated);
+    usage.device(m_->peer, "long_prefill", m_->peer_allocated);
+    if (m_->ctx) usage.device(m_->peer, "mmq_buffers", m_->ctx->allocated_bytes());
 }
 
 void PeerShare::prepare(const Layer& L, const std::vector<Expert>& experts) {
@@ -411,6 +437,11 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
         Group g;
         g.i0 = i0;
         g.i1 = i1;
+        if (!L.stage && (L.blob_bytes > L.stride ||
+            L.stride * (i1-i0) > d.group_bytes)) {
+            err = "peer share: an expert group does not fit the share's buffers";
+            return false;
+        }
         // the group's rows, cut into launches of at most launch_rows rows
         Cut l;
         int k0 = 0;
@@ -463,10 +494,24 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
         const size_t bb = (mmq::q8_bytes(1, d.n_embd) - mmq::q8_bytes(0, d.n_embd)) / kb;   // bytes of one block
         for (int64_t r0 = 0; r0 < n_tokens; r0 += kQuantRows) {
             const int64_t nr = std::min<int64_t>(kQuantRows, n_tokens - r0);
-            mmq::quantize(x + (size_t) r0 * (size_t) d.n_embd, nullptr, m.dxq, L.gu_type, d.n_embd, d.n_embd, nr, m.s_main);
+            mmq::quantize(x + (size_t) r0 * (size_t) d.n_embd, nullptr, m.dxq, L.gu_type, d.n_embd, d.n_embd, nr,
+                          m.s_main);
             take(cudaGetLastError());
-            take(cudaMemcpy2DAsync((uint8_t*) m.hxq + (size_t) r0 * bb, (size_t) n_tokens * bb, m.dxq, (size_t) nr * bb,
-                                   (size_t) nr * bb, kb, cudaMemcpyDeviceToHost, m.s_main));
+            const size_t width = (size_t) nr * bb;
+            const size_t pitch = (size_t) n_tokens * bb;
+            if (d.direct) {
+                cudaMemcpy3DPeerParms p{};
+                p.srcPtr = make_cudaPitchedPtr(m.dxq, width, width, kb);
+                p.srcDevice = m.main;
+                p.dstPtr = make_cudaPitchedPtr(m.hxq, pitch, pitch, kb);
+                p.dstPos = make_cudaPos((size_t) r0 * bb, 0, 0);
+                p.dstDevice = m.peer;
+                p.extent = make_cudaExtent(width, kb, 1);
+                take(cudaMemcpy3DPeerAsync(&p, m.s_main));
+            } else {
+                take(cudaMemcpy2DAsync((uint8_t*) m.hxq + (size_t) r0 * bb, pitch, m.dxq, width, width, kb,
+                                  cudaMemcpyDeviceToHost, m.s_main));
+            }
         }
         take(cudaEventRecord(m.ev_xq, m.s_main));
         const cudaError_t q = cudaStreamQuery(m.s_main);
@@ -521,6 +566,15 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
                 m.flush_stream(ps);
                 // the rows out, once the main card has copied the last ones from there
                 const size_t bytes = (size_t) l.rows * (size_t) d.n_embd * 4;
+                if (d.direct) {
+                    const core::OnDevice om(m.main);
+                    m.note_err(cudaStreamWaitEvent(mr, m.ev_done[b], 0));
+                    float* rows = dst + (size_t) l.r0 * (size_t) d.n_embd;
+                    m.note_err(cudaMemcpyPeerAsync(rows, m.main, m.out[b], m.peer, bytes, mr));
+                    m.note_err(cudaEventRecord(m.ev_rows[b], mr));
+                    m.flush_stream(mr);
+                    continue;
+                }
                 m.note_err(cudaStreamWaitEvent(so, m.ev_done[b], 0));
                 m.note_err(cudaStreamWaitEvent(so, m.ev_rows[b], 0));
                 m.note_err(cudaMemcpyAsync(m.hrows[b], m.out[b], bytes, cudaMemcpyDeviceToHost, so));

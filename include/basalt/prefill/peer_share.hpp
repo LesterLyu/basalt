@@ -16,6 +16,8 @@
 #include <string>
 #include <vector>
 
+namespace basalt::core { struct MemoryUsage; }
+
 namespace basalt::prefill {
 
 class PeerShare {
@@ -33,6 +35,7 @@ public:
         int64_t launch_rows = 1024;    ///< rows of one launch; a group with more takes several
         int stage_bufs = kMaxBufs;     ///< groups staged at once (1 to 3)
         int bufs = kMaxBufs;           ///< launches in flight (2 or 3)
+        bool direct = false;           ///< use already enabled, bidirectional CUDA peer access
     };
     /// Device bytes on the second card, and pinned host bytes, `open` takes.
     static uint64_t peer_bytes(const Dims& d);
@@ -44,6 +47,7 @@ public:
     PeerShare& operator=(const PeerShare&) = delete;
 
     bool open(int main_device, int peer_device, const Dims& d, std::string& err);
+    void memory_usage(core::MemoryUsage& usage) const;
 
     /// One launch as the caller's steps see it (second card).
     struct Launch {
