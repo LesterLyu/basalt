@@ -303,6 +303,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         cudaEventSynchronize(B.copied);                  // the pinned staging of the launch before last is free
         cudaStreamWaitEvent(copy_, B.done, 0);           // so is its device buffer
         std::vector<int> from_file;
+        std::vector<int> from_peer;
         for (int q = 0; q < nb; ++q) {
             const int e = used[b0 + (size_t) q];
             uint8_t* dst = B.blobs + staged_stride(el) * (size_t) q;
@@ -319,11 +320,22 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
                 cudaMemcpyAsync(dst, src.pinned, L.bytes, cudaMemcpyHostToDevice, copy_);
                 B.h_w_gu[q] = dst;
                 B.h_w_dn[q] = dst + L.down_off;
+            } else if (src.peer) {
+                if (!tier_->peer_for(il - tier_lo_)->read_slot(src.peer, B.host + slot_ * (size_t) q, L.bytes, err)) return false;
+                from_peer.push_back(q);
+                B.h_w_gu[q] = dst;
+                B.h_w_dn[q] = dst + L.down_off;
             } else {
                 from_file.push_back(q);
                 B.h_w_gu[q] = dst;
                 B.h_w_dn[q] = dst + L.down_off;
             }
+        }
+        if (!from_peer.empty()) {
+            if (!tier_->peer_for(il - tier_lo_)->read_wait(err)) return false;
+            for (int q : from_peer)
+                cudaMemcpyAsync(B.blobs + staged_stride(el) * (size_t) q, B.host + slot_ * (size_t) q, L.bytes,
+                                cudaMemcpyHostToDevice, copy_);
         }
         if (!from_file.empty()) {
             std::atomic<bool> read_ok{true};
