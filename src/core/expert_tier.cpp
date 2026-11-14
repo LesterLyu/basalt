@@ -62,6 +62,7 @@ constexpr size_t kEvents = 2 * kMaxPending;      // a window's and the last one'
 ExpertTier::ExpertTier(ExpertTierSpec spec) : s_(std::move(spec)) {}
 
 ExpertTier::~ExpertTier() {
+    if (peer_decode_rows_) cudaFree(peer_decode_rows_);
     std::string read_err;
     await_reads(read_err);   // the reads write into the RAM tier freed below
     if (file_.data() != nullptr) platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped
@@ -262,6 +263,25 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         use_compact_est ? ((homes_.main + homes_.peer) > 0 ? cold_ram_bytes(homes_.main + homes_.peer) : compact_ram_total)
                         : (uint64_t) (homes_.ram + 1) * one_each_ram;
     const uint64_t ram_floor = tier_reserve + (homes_.ram > 0 ? core::pin_tracking_bytes(est_ram_bytes) : 0);
+    if (s_.direct_peer_results && peers_.size() == 1 && core::vmm::tcc_mode()) {
+        const int helper = peers_[0]->device();
+        int tcc = 0, access = 0;
+        if (cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, helper) == cudaSuccess && tcc &&
+            cudaDeviceCanAccessPeer(&access, helper, main_) == cudaSuccess && access) {
+            cudaError_t enabled;
+            {
+                OnDevice on(helper);
+                enabled = cudaDeviceEnablePeerAccess(main_, 0);
+                if (enabled != cudaSuccess) cudaGetLastError();
+            }
+            if (enabled == cudaSuccess || enabled == cudaErrorPeerAccessAlreadyEnabled) {
+                if (cudaMalloc((void**) &peer_decode_rows_, (size_t) kMaxK * s_.n_embd * sizeof(float)) == cudaSuccess)
+                    basalt::log::info(s_.area.c_str(), "decode experts: direct peer results");
+                else { peer_decode_rows_ = nullptr; cudaGetLastError(); }
+            }
+        }
+    }
+
     // the base arena (homes, or copies a long prompt borrows) leaves its reserve free; plan_ext() sizes what fills it
     // beside a short prompt
     reserve_ = reserve.beside_homes;

@@ -463,6 +463,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     const int lo = tier_lo_[(size_t) card], n = tier_n_[(size_t) card];
     core::ExpertTierSpec s;
     s.gpu_single_miss = tiers_.gpu_single_miss;
+    s.direct_peer_results = true;
     s.main_promote_misses = tiers_.main_promote_misses;
     s.area = "basalt deepseek41";
     s.name = "deepseek41";

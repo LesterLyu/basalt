@@ -1024,13 +1024,14 @@ public:
             err = "deepseek41: v8 per-expert layers require --gpu-mode split or single GPU";
             return false;
         }
+        float* peer_rows = route_prefill_ ? nullptr : tier_->peer_decode_rows();
         PeerArm armed;
         if (peer && !peer->prepare_for_copy_pump(err)) return false;
         tier_->pump(tl, 0);   // retire finished promotions before lookup; new copies start behind the layer's sum
         if (peer && !m_.has_overlay()) {
             kernels::NativeExpertLayout limited = L;
             limited.swiglu_limit = g_.clamp_exp[(size_t) il];
-            if (!peer->arm(limited, h_x_, T, K, core::policy::peer_groups(T), err)) return false;
+            if (!peer->arm(limited, h_x_, T, K, core::policy::peer_groups(T), err, peer_rows)) return false;
             armed.peer = peer;
         }
         await_ids(st, T * K);
@@ -1095,7 +1096,7 @@ public:
             const kernels::NativeExpertLayout* layouts[core::ExpertTier::kMaxK]{};
             for (int r = 0; r < T*K; ++r) if (const auto* v = m_.replacement(il,h_ids_[r])) layouts[r] = &v->layout;
             TierScope launch_profile(m_.tier_profile(),TierProfile::PeerLaunch);
-            if (!tier_->launch_peer(il, limited, h_x_, h_ids_, T, K, kind, err, m_.has_overlay() ? layouts : nullptr)) return false;
+            if (!tier_->launch_peer(il, limited, h_x_, h_ids_, T, K, kind, err, layouts, peer_rows)) return false;
         }
 
         // the GPU's share: the experts the VRAM tier holds; the fetched ones in a second plan, once their copies landed
@@ -1286,8 +1287,11 @@ public:
         // the sum goes out now, behind the word the host writes once the CPU's and the second card's rows landed: its
         // launch and the next layer's are off the path from the last rows to the sum
         WindowRowPtrs rp{};
-        for (int r = 0; r < T * K; ++r)
-            rp.p[r] = lk.dev[uidx[r]] ? ex_rows_ + (size_t) r * n : lk.dropped[uidx[r]] ? tier_->zero_row() : d_rows_ + (size_t) r * n;
+        for (int r = 0; r < T * K; ++r) {
+            const int u = uidx[r];
+            const float* rows = lk.dev[u] ? ex_rows_ : (peer_rows && lk.peer[u] ? peer_rows : d_rows_);
+            rp.p[r] = lk.dropped[u] ? tier_->zero_row() : rows + (size_t) r * n;
+        }
         if (cpu || reading || on_peer) {
             jw.word = h_join_;
             jw.value = ++sc_->join_seq;
@@ -1371,13 +1375,14 @@ public:
             err = "deepseek41: v8 per-expert layers require --gpu-mode split or single GPU";
             return false;
         }
+        float* peer_rows = route_prefill_ ? nullptr : tier_->peer_decode_rows();
         PeerArm armed;
         if (peer && !peer->prepare_for_copy_pump(err)) return false;
         tier_->pump(tl, 0);
         if (peer && !m_.has_overlay()) {
             kernels::NativeExpertLayout limited = L;
             limited.swiglu_limit = g_.clamp_exp[(size_t) il];
-            if (!peer->arm(limited, h_x_, 1, K, core::policy::peer_groups(1), err)) return false;
+            if (!peer->arm(limited, h_x_, 1, K, core::policy::peer_groups(1), err, peer_rows)) return false;
             armed.peer = peer;
         }
         if (shared_out) await_ids(st, K);
@@ -1418,7 +1423,7 @@ public:
             const kernels::NativeExpertLayout* layouts[core::ExpertTier::kMaxK]{};
             for (int r = 0; r < K; ++r) if (const auto* v = m_.replacement(il,lk.experts[r])) layouts[r] = &v->layout;
             TierScope launch_profile(m_.tier_profile(),TierProfile::PeerLaunch);
-            if (!tier_->launch_peer(il, limited, h_x_, lk.experts, 1, K, kind, err, m_.has_overlay() ? layouts : nullptr)) return false;
+            if (!tier_->launch_peer(il, limited, h_x_, lk.experts, 1, K, kind, err, layouts, peer_rows)) return false;
         }
 
         // the GPU's share: the experts the VRAM tier holds, one group each, writing the row of their router index; the
@@ -1592,8 +1597,10 @@ public:
         // the sum goes out now, behind the word the host writes once the CPU's and the second card's rows landed: its
         // launch and the next layer's are off the path from the last rows to the sum
         RowPtrs rp{};
-        for (int k = 0; k < K; ++k)
-            rp.p[k] = lk.dev[k] ? ex_rows_ + (size_t) k * g_.n_embd : lk.dropped[k] ? tier_->zero_row() : d_rows_ + (size_t) k * g_.n_embd;
+        for (int k = 0; k < K; ++k) {
+            const float* rows = lk.dev[k] ? ex_rows_ : (peer_rows && lk.peer[k] ? peer_rows : d_rows_);
+            rp.p[k] = lk.dropped[k] ? tier_->zero_row() : rows + (size_t) k * g_.n_embd;
+        }
         if (cpu || reading || on_peer) {
             jw.word = h_join_;
             jw.value = ++sc_->join_seq;
