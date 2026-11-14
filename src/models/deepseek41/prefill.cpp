@@ -108,9 +108,10 @@ public:
             const Card& cd = cd_[c];
             usage.device(dev_[c], "long_prefill", cd.allocated_bytes + cd.stage_raw_bytes);
             if (cd.ffn) cd.ffn->memory_usage(usage);
+            if (op_[c]) op_[c]->batch_memory_usage(usage);
         }
     }
-    bool init(std::string& err) {
+    bool init(bool ahead, std::string& err) {
         const size_t n = (size_t) g_.n_embd, C = (size_t) cap_;
         const size_t cols = (size_t) m_.pack().engram.hash.n_cols() * 256;
         dump_dir_ = m_.diag_dump();
@@ -129,7 +130,7 @@ public:
         for (int c = 0; c < nc_; ++c) {
             core::OnDevice here(dev_[c]);
             Card& cd = cd_[c];
-            cd.ffn = make_prefill_ffn(m_, *op_[c], cap_, err, nc_ > 1 ? c : 0);
+            cd.ffn = make_prefill_ffn(m_, *op_[c], st_[c], cap_, ahead, err, nc_ > 1 ? c : 0);
             if (!cd.ffn) return false;
             if (!op_[c]->expert_tier(err)) return false;   // the FFN has it open by now
             cd.batch_open = op_[c]->open_batch(cap_, err);
@@ -263,11 +264,10 @@ public:
             rates[c].rows1 = rp.sm_hz * prefill::kMmqMacsPerSmCycle / macs;
             rates[c].sm_hz0 = rm.sm_hz;
         }
-        const int64_t pairs = (int64_t) std::min(cap_, total_tokens) * (int64_t) g_.n_used;
-        uint64_t ahead_need[2] = {0, 0};
+        const prefillp::Dims dims = m_.prompt_dims();
+        const uint64_t ahead_need = prefillp::use_ahead(dims, cap_, total_tokens) ? prefillp::ahead_bytes(dims, cap_) : 0;
         uint64_t floor_c[2] = {0, 0};
         for (int c = 0; c < 2; ++c) {
-            if (pairs >= prefillp::kAheadPairs) ahead_need[c] = prefillp::ahead_bytes(m_.prompt_dims());
             std::string te;
             if (const core::ExpertTier* t = op_[c] ? op_[c]->expert_tier(te) : nullptr) floor_c[c] = t->free_floor();
         }
@@ -290,8 +290,8 @@ public:
             const int p = 1 - c;
             const prefill::PeerShare::Dims d = make_dims(lrows, bufs);
             const uint64_t need_peer =
-                prefill::PeerShare::peer_bytes(d) + ahead_need[p] + std::max(kSplitShareHeadroom, floor_c[p]);
-            const uint64_t need_main = basalt::prefill::mmq::q8_bytes(2048, g_.n_embd) + ahead_need[c] +
+                prefill::PeerShare::peer_bytes(d) + ahead_need + std::max(kSplitShareHeadroom, floor_c[p]);
+            const uint64_t need_main = basalt::prefill::mmq::q8_bytes(2048, g_.n_embd) + ahead_need +
                                        std::max(kSplitShareHeadroom, floor_c[c]);
             uint64_t free_p = 0, free_m = 0, tot = 0;
             std::string why;
@@ -909,18 +909,18 @@ private:
 
 }  // namespace
 
-std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps& ops, void* stream, int max_chunk, std::string& err) {
+std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps& ops, void* stream, int max_chunk, bool ahead, std::string& err) {
     LayerOps* op[2] = { &ops, &ops };
     void* st[2] = { stream, stream };
     auto p = std::make_unique<PrefillImpl>(model, op, st, max_chunk);
-    if (!p->init(err)) return nullptr;
+    if (!p->init(ahead, err)) return nullptr;
     return p;
 }
 
-std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps* const ops[2], void* const stream[2], int max_chunk,
+std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps* const ops[2], void* const stream[2], int max_chunk, bool ahead,
                                       std::string& err) {
     auto p = std::make_unique<PrefillImpl>(model, ops, stream, max_chunk);
-    if (!p->init(err)) return nullptr;
+    if (!p->init(ahead, err)) return nullptr;
     return p;
 }
 

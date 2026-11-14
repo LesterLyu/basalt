@@ -39,13 +39,14 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         {
             if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
             open_prompt_path(plan_tokens);
-            if (plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(plan_tokens));
+            if (plan_tokens >= kLendTierTokens && !m_.tiers().keep_main_expert_homes)
+                lend_tiers(prefill_lend_bytes(plan_tokens));
             // the caches take their memory before the prompt workspaces do
             if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
             if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
                 // a long context's caches left no room: a short prompt/tail runs decode windows
                 // beside the hot VRAM tier without lending it; a longer read borrows the tier's memory
-                if (r.n_tokens < step_tail) {
+                if (r.n_tokens < kStepFallbackTokens) {
                     if (short_prompt_) {
                         short_prompt_ = false;
                         if (!r.more) in_prompt_ = false;
@@ -273,30 +274,51 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
     }
     // the reserve stays free through the read: the chunk halves to fit above it
     std::string te;
-    uint64_t floor_b = 0;
-    for (int c = 0; c < nc_; ++c)
-        if (const core::ExpertTier* tier = op_[(size_t) c]->expert_tier(te)) floor_b = std::max(floor_b, tier->free_floor());
+    uint64_t floor_b = 0, loanable = UINT64_MAX;
+    core::ExpertTier* tiers[2] = {};
+    for (int c = 0; c < nc_; ++c) {
+        core::OnDevice on(m_.card_device(c));
+        tiers[c] = op_[(size_t) c]->expert_tier(te);
+        if (const auto* tier = tiers[c]) floor_b = std::max(floor_b, tier->free_floor());
+        loanable = std::min(loanable, tiers[c] ? tiers[c]->loanable_bytes() : 0);
+    }
+    const bool slabs = tiers[0] && tiers[0]->malloc_slab_backed();
     const bool beside = short_prompt_;
     const uint64_t margin = std::max(beside ? prefillp::kShortMargin : prefillp::kMargin, floor_b);
     // a short read keeps its reusable 1024-token workspace when the tiers leave room for it; when they do not,
     // plan for its own size: the chunk this prompt needs may be smaller and still fit beside them, so the run
     // reads it without lending the VRAM expert tier
-    int plan_t = beside ? prefillp::kShortChunk : tokens;   // the token count the standing plan was made for
-    prefillp::Fit fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
+    int plan_t = beside && !slabs ? prefillp::kShortChunk : tokens;   // the token count the standing plan was made for
+    prefillp::Fit fit = prefillp::plan_chunk(d, slabs ? free_b + loanable : free_b, margin, plan_t,
+                                           m_.tiers().prefill_chunk, prefillp::kMinChunk, slabs);
     if (beside && !fit.chunk && tokens < plan_t) {
         plan_t = tokens;
-        fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
+        fit = prefillp::plan_chunk(d, free_b, margin, plan_t, m_.tiers().prefill_chunk);
     }
     if (!fit.chunk) {
         err = "deepseek41: " + fit.error;
         return false;
     }
-    for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap /= 2) {
+    for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap = prefillp::next_chunk(cap, slabs)) {
         std::string e;
+        if (slabs) {
+            const uint64_t need = prefillp::chunk_bytes(d, cap, plan_t) + margin;
+            bool fits = true;
+            for (int c = 0; c < nc_; ++c) {
+                core::OnDevice on(m_.card_device(c));
+                uint64_t free = 0;
+                if (core::device_memory(m_.card_device(c), free, total_b, e) && free >= need) continue;
+                auto* tier = tiers[c];
+                if (!tier || !tier->lend(need > tier->free_floor() ? need - tier->free_floor() : 0)) fits = false;
+            }
+            if (!fits) continue;
+        }
         LayerOps* ops_a[2] = {op_[0].get(), op_[1].get()};
         void* sts[2] = {stream_on(0), stream_on(head_)};
-        prefill_ = split_ ? make_prefill(m_, ops_a, sts, cap, e) : make_prefill(m_, *op_[0], stream_on(0), cap, e);
-        const uint64_t after = prefillp::chunk_bytes(d, cap, plan_t) - prefillp::workspace_bytes(d, cap) + margin;
+        const bool ahead = prefillp::use_ahead(d, cap, plan_t);
+        prefill_ = split_ ? make_prefill(m_, ops_a, sts, cap, ahead, e) : make_prefill(m_, *op_[0], stream_on(0), cap, ahead, e);
+        const uint64_t after = margin + (d.reuse_stage ? 0 :
+            prefillp::chunk_bytes(d, cap, plan_t) - prefillp::workspace_bytes(d, cap));
         bool fits = prefill_ != nullptr;
         for (int c = 0; fits && c < nc_; ++c) {
             uint64_t f = 0;
@@ -310,6 +332,9 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         }
         prefill_.reset();
         if (!e.empty()) err = e;
+        if (slabs && cap > prefillp::kMinChunk && !err.empty())
+            basalt::log::info("basalt deepseek41", "prompt workspace: trying a smaller chunk after %d tokens did not fit (%s)",
+                              cap, err.c_str());
     }
     if (err.empty()) err = "deepseek41: not enough free device memory for the prompt workspaces";
     return false;
@@ -317,7 +342,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
 
 uint64_t Session::prefill_lend_bytes(int tokens) const {
     const prefillp::Dims d = m_.prompt_dims();
-    int c = prefillp::kMaxChunk;
+    int c = m_.tiers().prefill_chunk;
     while (c / 2 >= tokens && c / 2 >= prefillp::kMinChunk) c /= 2;
     return prefillp::chunk_bytes(d, c, tokens) + prefillp::kMargin + (256ull << 20);
 }
@@ -413,10 +438,11 @@ void Session::close_prompt_path(bool reset_prompt) {
     std::string e;
     core::ExpertTier* t = ops_->expert_tier(e);
     if (!t) return;
-    if (short_prompt_) {
+    if (short_prompt_ && !t->malloc_slab_backed()) {
         if (prefill_) prefill_->close_split_shares();
         return;
     }
+    short_prompt_ = false;
     for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
     prefill_.reset();
     for (int c = 0; c < nc_; ++c) {

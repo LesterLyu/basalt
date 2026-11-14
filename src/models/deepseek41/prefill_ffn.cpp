@@ -35,11 +35,18 @@ PrefillFfnImpl::~PrefillFfnImpl() {
     if (ids_ev_out_) cudaEventDestroy(ids_ev_out_);
     if (ids_st_) cudaStreamDestroy(ids_st_);
     if (copy_) cudaStreamDestroy(copy_);
-    for (void* p : dev_) cudaFree(p);
+    if (pool_) {
+        for (void* p : dev_) cudaFreeAsync(p, stream_);
+        cudaStreamSynchronize(stream_);
+        cudaMemPoolTrimTo(pool_, 0);
+        cudaMemPoolDestroy(pool_);
+    } else {
+        for (void* p : dev_) cudaFree(p);
+    }
     for (void* p : pinned_) cudaFreeHost(p);
 }
 
-bool PrefillFfnImpl::init(std::string& err) {
+bool PrefillFfnImpl::init(bool ahead, std::string& err) {
     core::OnDevice here(device_);
     namespace mmq = basalt::prefill::mmq;
     all_stq_ = !m_.pack().experts.empty();
@@ -63,6 +70,19 @@ bool PrefillFfnImpl::init(std::string& err) {
     }
     PromptHost& host = m_.prompt_host();
     slot_ = host.slot;   // the products step from expert to expert in whole blocks of the layer's two formats
+    reuse_stage_ = core::vmm::tcc_mode();
+    if (ahead && reuse_stage_) {
+        int supported = 0;
+        if (cudaDeviceGetAttribute(&supported, cudaDevAttrMemoryPoolsSupported, device_) == cudaSuccess && supported) {
+            cudaMemPoolProps props{};
+            props.allocType = cudaMemAllocationTypePinned;
+            props.location = {cudaMemLocationTypeDevice, device_};
+            if (cudaMemPoolCreate(&pool_, &props) != cudaSuccess) {
+                pool_ = nullptr;
+                cudaGetLastError();
+            }
+        }
+    }
     const size_t K = (size_t) g_.n_used, n = (size_t) g_.n_embd;
     max_rows_ = prefillp::stage_rows(K, cap_);
     const size_t E = (size_t) cap_ * K, R = (size_t) max_rows_, ff = (size_t) g_.n_ff_exp;
@@ -125,8 +145,10 @@ bool PrefillFfnImpl::init(std::string& err) {
          cudaStreamCreateWithFlags(&ids_st_, cudaStreamNonBlocking) == cudaSuccess &&
          cudaEventCreateWithFlags(&ids_ev_in_, cudaEventDisableTiming) == cudaSuccess &&
          cudaEventCreateWithFlags(&ids_ev_out_, cudaEventDisableTiming) == cudaSuccess;
+    if (ok && ahead && reuse_stage_) ok = ahead_buffers();
+    if (ok && pool_) ok = cudaStreamSynchronize(stream_) == cudaSuccess;
     if (!ok) {
-        err = "out of memory for the prefill expert buffers";
+        if (err.empty()) err = "out of memory for the prefill expert buffers";
         return false;
     }
     mmq::iota(ident_, (int64_t) E, nullptr);
@@ -217,7 +239,7 @@ void PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
             ahead_ = start_ahead();
             if (ahead_) {
                 const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
-                const int64_t target = std::min<int64_t>(prefillp::kAheadSlots, (int64_t) run_layers_ * G);
+                const int64_t target = std::min<int64_t>(ahead_slots(), (int64_t) run_layers_ * G);
                 std::string ignored;
                 while (issued_ < target) {
                     if (!issue_next(ignored)) break;
@@ -512,11 +534,11 @@ void PrefillFfnImpl::dense(const DevTensor* w, int rows, int cols, const void* x
     ctx_.run(p, stream);
 }
 
-std::unique_ptr<PrefillFfn> make_prefill_ffn(const DsModel& model, LayerOps& ops, int max_tokens, std::string& err,
+std::unique_ptr<PrefillFfn> make_prefill_ffn(const DsModel& model, LayerOps& ops, void* stream, int max_tokens, bool ahead, std::string& err,
                                              int card) {
     core::OnDevice here(model.card_device(card));   // the launch context binds to the card that runs the products
-    auto p = std::make_unique<PrefillFfnImpl>(model, ops, max_tokens, card);
-    if (!p->init(err)) return nullptr;
+    auto p = std::make_unique<PrefillFfnImpl>(model, ops, (cudaStream_t) stream, max_tokens, card);
+    if (!p->init(ahead, err)) return nullptr;
     return p;
 }
 

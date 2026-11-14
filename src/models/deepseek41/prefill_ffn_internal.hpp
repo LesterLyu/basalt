@@ -16,6 +16,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
@@ -92,15 +93,15 @@ using namespace prefill_ffn_detail;
 
 class PrefillFfnImpl final : public PrefillFfn {
 public:
-    PrefillFfnImpl(const DsModel& m, LayerOps& ops, int cap, int card)
-        : m_(m), g_(m.geo()), ops_(ops), cap_(cap), device_(m.card_device(card)), tier_lo_(m.tier_lo(card)) {}
+    PrefillFfnImpl(const DsModel& m, LayerOps& ops, cudaStream_t stream, int cap, int card)
+        : m_(m), g_(m.geo()), ops_(ops), stream_(stream), cap_(cap), device_(m.card_device(card)), tier_lo_(m.tier_lo(card)) {}
     void memory_usage(core::MemoryUsage& usage) const override {
         usage.device(device_, "long_prefill", allocated_bytes_);
         usage.device(device_, "mmq_buffers", ctx_.allocated_bytes());
     }
     // prefill_ffn.cpp
     ~PrefillFfnImpl() override;
-    bool init(std::string& err);
+    bool init(bool ahead, std::string& err);
     void chunk_layers(const std::vector<int>& tokens) override;
     void prepare_routed(int il, int T, const int32_t* ids, void* stream) override;
     bool routed(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
@@ -169,6 +170,7 @@ private:
     bool start_ahead();
     void release_done(bool wait_oldest);
     bool wait_ready(int64_t seq, std::string& err);
+    int ahead_slots() const { return reuse_stage_ ? prefillp::kReusedAheadSlots : prefillp::kAheadSlots; }
     bool ahead_buffers();
     bool issue_next(std::string& err);
     bool routed_ahead(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, cudaStream_t st,
@@ -181,7 +183,8 @@ private:
     template <class P>
     bool dev(P*& p, size_t bytes) {
         void* v = nullptr;
-        if (cudaMalloc(&v, bytes) != cudaSuccess) return false;
+        const auto status = pool_ ? cudaMallocFromPoolAsync(&v, bytes, pool_, stream_) : cudaMalloc(&v, bytes);
+        if (status != cudaSuccess) return false;
         dev_.push_back(v);
         allocated_bytes_ += bytes;
         p = (P*) v;
@@ -201,9 +204,12 @@ private:
     const Geometry& g_;
     LayerOps& ops_;
     core::ExpertTier* tier_ = nullptr;
+    cudaStream_t stream_ = nullptr;
+    cudaMemPool_t pool_ = nullptr;
     bool tier_tried_ = false;
     prefill::PeerShare* split_share_ = nullptr;
     prefill::ShareRates split_rates_{};
+    bool reuse_stage_ = false;
     struct Stage {
         uint8_t *blobs = nullptr, *host = nullptr;
         int32_t* tok = nullptr;

@@ -397,8 +397,9 @@ prefillp::Dims DsModel::prompt_dims() const {
     auto is_stq_or_exl3 = [](int t) {
         return basalt::kernels::cpu::exl3_supported(t) || basalt::kernels::cpu::stq_pair_supported(t);
     };
+    d.reuse_stage = core::vmm::tcc_mode();
     for (const ExpertLayer& e : pack_.experts) {
-        d.expert_blob_bytes = std::max<uint64_t>(d.expert_blob_bytes, e.blob_bytes);
+        d.expert_blob_bytes = std::max<uint64_t>(d.expert_blob_bytes, d.reuse_stage ? staged_stride(e) : e.blob_bytes);
         if (is_stq_or_exl3(e.gu_type) || is_stq_or_exl3(e.d_type)) has_stq = true;
         for (int t : e.expert_gu_type)
             if (is_stq_or_exl3(t)) { has_stq = true; break; }

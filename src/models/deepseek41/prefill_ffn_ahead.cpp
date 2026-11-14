@@ -277,7 +277,7 @@ bool PrefillFfnImpl::start_ahead() {
     ring_ = host.ring;
     ring_pieces_ = host.ring_pieces;
     if (pf_base_.back() > 0 && ring_pieces_ < kStageExperts) return false;   // a launch's pieces must fit at once
-    if (!ahead_buffers()) return false;
+    if (reuse_stage_ ? !dstage_[0].blobs : !ahead_buffers()) return false;
     cudaStreamSynchronize(copy_);
     for (const auto& o : pf_out_) pf_events_.push_back(o.first);
     pf_out_.clear();
@@ -338,7 +338,9 @@ bool PrefillFfnImpl::ahead_buffers() {
     if (ahead_ready_) return true;
     const size_t E = (size_t) cap_ * g_.n_used;
     if (!tok_all_ && !dev(tok_all_, E * 4)) return false;
-    for (Stage& b : dstage_) {
+    for (int i = 0; i < ahead_slots(); ++i) {
+        Stage& b = dstage_[i];
+        if (reuse_stage_ && i < 2) b.blobs = stage_[i].blobs;
         if ((!b.blobs && !dev(b.blobs, slot_ * kStageExperts)) ||
             (!b.w_gu && !dev(b.w_gu, kStageExperts * sizeof(void*))) ||
             (!b.w_dn && !dev(b.w_dn, kStageExperts * sizeof(void*))) ||
@@ -358,7 +360,7 @@ bool PrefillFfnImpl::issue_next(std::string& err) {
     namespace mmq = basalt::prefill::mmq;
     const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
     const int l = (int) (issued_ / G), g = (int) (issued_ % G);   // the card's layer, in its order
-    Stage& D = dstage_[issued_ % prefillp::kAheadSlots];
+    Stage& D = dstage_[issued_ % ahead_slots()];
     const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + l)];
     const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp);
     const bool zero_copy = mmq::read_past_bytes(el.gu_type, g_.n_embd) == 0 &&
@@ -486,7 +488,7 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const int32_t* 
     for (int g = 0; g < G; ++g) {
         while (issued_ <= consumed_)
             if (!issue_next(err)) return false;
-        Stage& D = dstage_[consumed_ % prefillp::kAheadSlots];
+        Stage& D = dstage_[consumed_ % ahead_slots()];
         const int e0 = g * kStageExperts, e1 = std::min(NE, e0 + kStageExperts);
         cudaStreamWaitEvent(st, D.copied, 0);
         // sub-ranges of experts of at most max_rows_ rows (one range unless the routing is very skewed); an expert
@@ -556,7 +558,7 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const int32_t* 
         }
         cudaEventRecord(D.done, st);
         ++consumed_;
-        while (issued_ < std::min<int64_t>(consumed_ + prefillp::kAheadSlots, (int64_t) run_layers_ * G))
+        while (issued_ < std::min<int64_t>(consumed_ + ahead_slots(), (int64_t) run_layers_ * G))
             if (!issue_next(err)) return false;
     }
     if (!peer.empty() && !active_share(il - tier_lo_)->join(st, err)) return false;
@@ -593,7 +595,7 @@ void PrefillFfnImpl::prefetch_loop(int nl) {
                 std::unique_lock<std::mutex> lk(pf_mu_);
                 pf_cv_.wait(lk, [&] { return pf_stop_ || s0 < pf_released_ + ring_pieces_; });
                 if (pf_stop_) return;
-                room = pf_released_ + ring_pieces_ - s0;
+                room = prefillp::ring_read_room(s0, pf_released_, ring_pieces_);
             }
             const size_t i1 = std::min(list.size(), i0 + (size_t) room);
             auto at = [&](size_t i) { return ring_ + (size_t) ((pf_base_[(size_t) l] + (int64_t) i) % ring_pieces_) * slot_; };

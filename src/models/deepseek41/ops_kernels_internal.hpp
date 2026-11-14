@@ -11,6 +11,7 @@
 #include "basalt/log.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/core/device.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/models/deepseek41/attn.hpp"
@@ -217,8 +218,10 @@ public:
         usage.device(dev_, "kv_state", kv_backing());
         usage.device(dev_, "scratch", allocated_bytes_);
         if (sc_ && usage.claim(sc_.get())) usage.device(dev_, "scratch", sc_->device_bytes);
-        if (batch_) batch_->memory_usage(usage);
         if (tier_) tier_->memory_usage(usage);
+    }
+    void batch_memory_usage(core::MemoryUsage& usage) const override {
+        if (batch_) batch_->memory_usage(usage);
     }
     uint64_t kv_backing() const override;
     bool stage_positions(int64_t pos0, int T, void* stream);
@@ -270,7 +273,7 @@ public:
         // caches are small) the largest chunk the context allows
         const uint64_t prompt_room = std::max(m_.context_bytes(card_) + prefillp::workspace_bytes(d, prefillp::kHomeChunk),
                                               prefillp::workspace_bytes(d, std::min(prefillp::kMaxChunk, ctx_)));
-        r.homes = prompt_room + prefillp::ahead_bytes(d) + prefillp::kMargin + mod_room +
+        r.homes = prompt_room + prefillp::ahead_bytes(d, std::min(prefillp::kMaxChunk, ctx_)) + prefillp::kMargin + mod_room +
                   (card_ == 0 && m_.pack().vision.bytes ? kVisionRoom : 0);
         r.beside_homes = prefillp::workspace_bytes(d, prefillp::kShortChunk) + prefillp::kShortMargin;
         r.modules = mod_room;
