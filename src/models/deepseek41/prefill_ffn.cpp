@@ -14,6 +14,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
@@ -98,8 +99,8 @@ constexpr int kTransferRows = prefill::PeerShare::kQuantRows;
 
 class Impl final : public PrefillFfn {
 public:
-    Impl(const DsModel& m, LayerOps& ops, int cap, int card)
-        : m_(m), g_(m.geo()), ops_(ops), cap_(cap), device_(m.card_device(card)), tier_lo_(m.tier_lo(card)) {}
+    Impl(const DsModel& m, LayerOps& ops, cudaStream_t stream, int cap, int card)
+        : m_(m), g_(m.geo()), ops_(ops), stream_(stream), cap_(cap), device_(m.card_device(card)), tier_lo_(m.tier_lo(card)) {}
     ~Impl() override {
         core::OnDevice here(device_);
         stop_prefetch();
@@ -131,7 +132,14 @@ public:
         if (ids_ev_out_) cudaEventDestroy(ids_ev_out_);
         if (ids_st_) cudaStreamDestroy(ids_st_);
         if (copy_) cudaStreamDestroy(copy_);
-        for (void* p : dev_) cudaFree(p);
+        if (pool_) {
+            for (void* p : dev_) cudaFreeAsync(p, stream_);
+            cudaStreamSynchronize(stream_);
+            cudaMemPoolTrimTo(pool_, 0);
+            cudaMemPoolDestroy(pool_);
+        } else {
+            for (void* p : dev_) cudaFree(p);
+        }
         for (void* p : pinned_) cudaFreeHost(p);
     }
 
@@ -139,7 +147,7 @@ public:
         usage.device(device_, "long_prefill", allocated_bytes_);
         usage.device(device_, "mmq_buffers", ctx_.allocated_bytes());
     }
-    bool init(std::string& err) {
+    bool init(bool ahead, std::string& err) {
         core::OnDevice here(device_);
         namespace mmq = basalt::prefill::mmq;
         all_stq_ = !m_.pack().experts.empty();
@@ -168,6 +176,19 @@ public:
             return false;
         }
         slot_ = host.slot;   // the products step from expert to expert in whole blocks of the layer's two formats
+        reuse_stage_ = core::vmm::tcc_mode();
+        if (ahead && reuse_stage_) {
+            int supported = 0;
+            if (cudaDeviceGetAttribute(&supported, cudaDevAttrMemoryPoolsSupported, device_) == cudaSuccess && supported) {
+                cudaMemPoolProps props{};
+                props.allocType = cudaMemAllocationTypePinned;
+                props.location = {cudaMemLocationTypeDevice, device_};
+                if (cudaMemPoolCreate(&pool_, &props) != cudaSuccess) {
+                    pool_ = nullptr;
+                    cudaGetLastError();
+                }
+            }
+        }
         const size_t K = (size_t) g_.n_used, n = (size_t) g_.n_embd;
         max_rows_ = prefillp::stage_rows(K, cap_);
         const size_t E = (size_t) cap_ * K, R = (size_t) max_rows_, ff = (size_t) g_.n_ff_exp;
@@ -231,8 +252,10 @@ public:
              cudaStreamCreateWithFlags(&ids_st_, cudaStreamNonBlocking) == cudaSuccess &&
              cudaEventCreateWithFlags(&ids_ev_in_, cudaEventDisableTiming) == cudaSuccess &&
              cudaEventCreateWithFlags(&ids_ev_out_, cudaEventDisableTiming) == cudaSuccess;
+        if (ok && ahead && reuse_stage_ && !m_.has_overlay()) ok = ahead_buffers();
+        if (ok && pool_) ok = cudaStreamSynchronize(stream_) == cudaSuccess;
         if (!ok) {
-            err = "out of memory for the prefill expert buffers";
+            if (err.empty()) err = "out of memory for the prefill expert buffers";
             return false;
         }
         mmq::iota(ident_, (int64_t) E, nullptr);
@@ -292,7 +315,7 @@ public:
                 ahead_ = start_ahead();
                 if (ahead_ && !m_.has_overlay()) {
                     const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
-                    const int64_t target = std::min<int64_t>(prefillp::kAheadSlots, (int64_t) run_layers_ * G);
+                    const int64_t target = std::min<int64_t>(ahead_slots(), (int64_t) run_layers_ * G);
                     std::string ignored;
                     while (issued_ < target) {
                         if (!issue_next(ignored)) break;
@@ -1226,7 +1249,7 @@ private:
         ring_ = host.ring;
         ring_pieces_ = host.ring_pieces;
         if (pf_base_.back() > 0 && ring_pieces_ < kStageExperts) return false;   // a launch's pieces must fit at once
-        if (!m_.has_overlay() && !ahead_buffers()) return false;
+        if (!m_.has_overlay() && (reuse_stage_ ? !dstage_[0].blobs : !ahead_buffers())) return false;
         cudaStreamSynchronize(copy_);
         for (const auto& o : pf_out_) pf_events_.push_back(o.first);
         pf_out_.clear();
@@ -1310,7 +1333,9 @@ private:
         if (ahead_ready_) return true;
         const size_t E = (size_t) cap_ * g_.n_used;
         if (!tok_all_ && !dev(tok_all_, E * 4)) return false;
-        for (Stage& b : dstage_) {
+        for (int i = 0; i < ahead_slots(); ++i) {
+            Stage& b = dstage_[i];
+            if (reuse_stage_ && i < 2) b.blobs = stage_[i].blobs;
             if ((!b.blobs && !dev(b.blobs, slot_ * kStageExperts)) ||
                 (!b.w_gu && !dev(b.w_gu, kStageExperts * sizeof(void*))) ||
                 (!b.w_dn && !dev(b.w_dn, kStageExperts * sizeof(void*))) ||
@@ -1324,13 +1349,15 @@ private:
         return true;
     }
 
+    int ahead_slots() const { return reuse_stage_ ? prefillp::kReusedAheadSlots : prefillp::kAheadSlots; }
+
     // Starts the copies of the next group of experts (in layer order) into its slot; they depend on no routing. VRAM
     // experts execute in place via w_gu/w_dn pointer tables with no D2D copy; the second card's experts stay where they are.
     bool issue_next(std::string& err) {
         namespace mmq = basalt::prefill::mmq;
         const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
         const int l = (int) (issued_ / G), g = (int) (issued_ % G);   // the card's layer, in its order
-        Stage& D = dstage_[issued_ % prefillp::kAheadSlots];
+        Stage& D = dstage_[issued_ % ahead_slots()];
         const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + l)];
         const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp);
         const bool zero_copy = mmq::read_past_bytes(el.gu_type, g_.n_embd) == 0 &&
@@ -1458,7 +1485,7 @@ private:
         for (int g = 0; g < G; ++g) {
             while (issued_ <= consumed_)
                 if (!issue_next(err)) return false;
-            Stage& D = dstage_[consumed_ % prefillp::kAheadSlots];
+            Stage& D = dstage_[consumed_ % ahead_slots()];
             const int e0 = g * kStageExperts, e1 = std::min(NE, e0 + kStageExperts);
             cudaStreamWaitEvent(st, D.copied, 0);
             // sub-ranges of experts of at most max_rows_ rows (one range unless the routing is very skewed); an expert
@@ -1528,7 +1555,7 @@ private:
             }
             cudaEventRecord(D.done, st);
             ++consumed_;
-            while (issued_ < std::min<int64_t>(consumed_ + prefillp::kAheadSlots, (int64_t) run_layers_ * G))
+            while (issued_ < std::min<int64_t>(consumed_ + ahead_slots(), (int64_t) run_layers_ * G))
                 if (!issue_next(err)) return false;
         }
         if (!peer.empty() && !active_share(il - tier_lo_)->join(st, err)) return false;
@@ -1612,7 +1639,8 @@ private:
     template <class P>
     bool dev(P*& p, size_t bytes) {
         void* v = nullptr;
-        if (cudaMalloc(&v, bytes) != cudaSuccess) return false;
+        const auto status = pool_ ? cudaMallocFromPoolAsync(&v, bytes, pool_, stream_) : cudaMalloc(&v, bytes);
+        if (status != cudaSuccess) return false;
         dev_.push_back(v);
         allocated_bytes_ += bytes;
         p = (P*) v;
@@ -1632,9 +1660,12 @@ private:
     const Geometry& g_;
     LayerOps& ops_;
     core::ExpertTier* tier_ = nullptr;
+    cudaStream_t stream_ = nullptr;
+    cudaMemPool_t pool_ = nullptr;
     bool tier_tried_ = false;
     prefill::PeerShare* split_share_ = nullptr;
     prefill::ShareRates split_rates_{};
+    bool reuse_stage_ = false;
     struct Stage {
         uint8_t *blobs = nullptr, *host = nullptr;
         int32_t* tok = nullptr;
@@ -1701,11 +1732,11 @@ private:
 
 }  // namespace
 
-std::unique_ptr<PrefillFfn> make_prefill_ffn(const DsModel& model, LayerOps& ops, int max_tokens, std::string& err,
+std::unique_ptr<PrefillFfn> make_prefill_ffn(const DsModel& model, LayerOps& ops, void* stream, int max_tokens, bool ahead, std::string& err,
                                              int card) {
     core::OnDevice here(model.card_device(card));   // the launch context binds to the card that runs the products
-    auto p = std::make_unique<Impl>(model, ops, max_tokens, card);
-    if (!p->init(err)) return nullptr;
+    auto p = std::make_unique<Impl>(model, ops, (cudaStream_t) stream, max_tokens, card);
+    if (!p->init(ahead, err)) return nullptr;
     return p;
 }
 

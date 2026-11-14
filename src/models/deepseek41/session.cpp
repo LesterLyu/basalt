@@ -1430,16 +1430,16 @@ private:
         const bool slabs = tiers[0] && tiers[0]->malloc_slab_backed();
         int plan_t = beside && !slabs ? prefillp::kShortChunk : tokens;   // the token count the standing plan was made for
         const uint64_t budget = beside && !slabs ? free_b : free_b + loanable;
-        prefillp::Fit fit = prefillp::plan_chunk(d, budget, margin, plan_t, m_.tiers().prefill_chunk);
+        prefillp::Fit fit = prefillp::plan_chunk(d, budget, margin, plan_t, m_.tiers().prefill_chunk, prefillp::kMinChunk, slabs);
         if (beside && !fit.chunk && tokens < plan_t) {
             plan_t = tokens;
-            fit = prefillp::plan_chunk(d, free_b, margin, plan_t, m_.tiers().prefill_chunk);
+            fit = prefillp::plan_chunk(d, free_b, margin, plan_t, m_.tiers().prefill_chunk, prefillp::kMinChunk, slabs);
         }
         if (!fit.chunk) {
             err = "deepseek41: " + fit.error;
             return false;
         }
-        for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap /= 2) {
+        for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap = prefillp::next_chunk(cap, slabs)) {
             for (uint64_t extra = 0; extra <= (512ull << 20); extra += 64ull << 20) {
                 std::string e;
                 if (!beside || slabs) {
@@ -1456,8 +1456,10 @@ private:
                 }
                 LayerOps* ops_a[2] = {op_[0].get(), op_[1].get()};
                 void* sts[2] = {stream_on(0), stream_on(head_)};
-                prefill_ = split_ ? make_prefill(m_, ops_a, sts, cap, e) : make_prefill(m_, *op_[0], stream_on(0), cap, e);
-                const uint64_t after = prefillp::chunk_bytes(d, cap, plan_t) - prefillp::workspace_bytes(d, cap) + margin;
+                const bool ahead = prefillp::use_ahead(d, cap, plan_t);
+                prefill_ = split_ ? make_prefill(m_, ops_a, sts, cap, ahead, e) : make_prefill(m_, *op_[0], stream_on(0), cap, ahead, e);
+                const uint64_t after = margin + (d.reuse_stage ? 0 :
+                    prefillp::chunk_bytes(d, cap, plan_t) - prefillp::workspace_bytes(d, cap));
                 bool fits = prefill_ != nullptr;
                 for (int c = 0; fits && c < nc_; ++c) {
                     uint64_t f = 0;
@@ -1473,6 +1475,9 @@ private:
                 (void) cudaGetLastError();
                 if (!slabs) break;
             }
+            if (slabs && cap > prefillp::kMinChunk && !err.empty())
+                basalt::log::info("basalt deepseek41", "prompt workspace: trying a smaller chunk after %d tokens did not fit (%s)",
+                                  cap, err.c_str());
         }
         if (err.empty()) err = "deepseek41: not enough free device memory for the prompt workspaces";
         return false;

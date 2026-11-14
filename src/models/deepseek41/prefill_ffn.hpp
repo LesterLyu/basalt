@@ -75,7 +75,7 @@ public:
 /// FFN built over `ops`' expert tier (layer_ops.hpp). With gpu-mode split, `card` says which card's layers it runs: its
 /// buffers live on that card's device and it stages experts from that card's tier. Default 0: every layer, the way a
 /// single card runs them.
-std::unique_ptr<PrefillFfn> make_prefill_ffn(const DsModel& model, LayerOps& ops, int max_tokens, std::string& err,
+std::unique_ptr<PrefillFfn> make_prefill_ffn(const DsModel& model, LayerOps& ops, void* stream, int max_tokens, bool ahead, std::string& err,
                                              int card = 0);
 
 }  // namespace basalt::models::deepseek41

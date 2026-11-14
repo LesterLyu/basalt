@@ -9,6 +9,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/vmm.hpp"
+#include "models/deepseek41/prompt_host.hpp"
 #include "basalt/core/expert_source.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/log.hpp"
@@ -586,8 +587,9 @@ prefillp::Dims DsModel::prompt_dims() const {
         return basalt::kernels::cpu::exl3_supported(t) || basalt::kernels::cpu::stq_pair_supported(t);
     };
     d.replacement_blob_bytes = overlay_max_bytes();
+    d.reuse_stage = core::vmm::tcc_mode();
     for (const ExpertLayer& e : pack_.experts) {
-        d.expert_blob_bytes = std::max<uint64_t>(d.expert_blob_bytes, e.blob_bytes);
+        d.expert_blob_bytes = std::max<uint64_t>(d.expert_blob_bytes, d.reuse_stage ? staged_stride(e) : e.blob_bytes);
         if (is_stq_or_exl3(e.gu_type) || is_stq_or_exl3(e.d_type)) has_stq = true;
         for (int t : e.expert_gu_type)
             if (is_stq_or_exl3(t)) { has_stq = true; break; }
