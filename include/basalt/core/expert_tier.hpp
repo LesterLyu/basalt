@@ -467,6 +467,10 @@ private:
     void restore(bool ranked_too);
     uint64_t expert_bytes(int layer, int id) const;
     uint64_t ram_stride(int layer) const;
+    uint64_t slot_capacity(int32_t slot) const;
+    uint8_t* ram_place(int layer, int32_t place) const;
+    int32_t take_spare(int layer, uint64_t bytes);
+    void release_spare(int layer, int32_t place);
     const ExpertTierSpec::Replacement* replacement(int layer, int id) const;
     bool pinned(int layer, int e) const { return ram_idx_[(size_t) layer * n_expert_ + e] >= 0; }
     /// Whether `layer` carries per-expert formats/sizes (from ExpertTierSpec::Layer or global expert_layout).
@@ -594,6 +598,9 @@ private:
     int64_t cap_per_layer_ = -1;            ///< --expert-cache or the diagnostic's slots per layer, -1 when neither
 
     std::vector<uint64_t> ram_stride_;
+    std::vector<uint8_t> mixed_file_;
+    std::vector<std::vector<uint64_t>> ram_offsets_;
+    std::vector<std::vector<int32_t>> ram_spares_;
     float* peer_decode_rows_ = nullptr;
     RamAllocation peer_workspace_backup_;
     std::vector<core::RamAllocation> ram_allocations_;

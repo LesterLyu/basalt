@@ -338,11 +338,6 @@ bool PeerExperts::open_slots(const std::vector<int64_t>& slot_bytes, std::string
     return ck(cudaDeviceSynchronize(), "slots", err);
 }
 
-bool PeerExperts::fill_slot(int32_t slot, const uint8_t* src, uint64_t bytes) {
-    On on(device_);
-    return cudaMemcpy(cache_.device_slot(slot), src, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
-}
-
 bool PeerExperts::read_slot(const uint8_t* blob, uint8_t* dst, uint64_t bytes, std::string& err) {
     On on(device_);
     return ck(cudaMemcpyAsync(dst,blob,bytes,cudaMemcpyDeviceToHost,refill_),"reading peer expert",err);
