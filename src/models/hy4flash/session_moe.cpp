@@ -71,6 +71,7 @@ bool Session::ensure_tier(std::string& err) {
             return false;
         }
         core::PeerExperts::set_capacity((int64_t) rows * g_.n_used);   // a batch window's entries on a second card
+        shared.staging_bytes = (size_t) rows * (1 + kMaxUsed) * g_.n_latent * sizeof(float);
         auto t = std::make_shared<core::ExpertTier>(m_.tier_spec(card));
         const core::ExpertTier::Reserve r = tier_reserve();
         core::LoadPlan* reads = m_.planning();

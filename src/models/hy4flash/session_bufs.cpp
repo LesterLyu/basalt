@@ -8,6 +8,7 @@ bool Session::build_scratch(Scratch& sc, std::string& err) {
     const int64_t ctx = m_.context();
     namespace mmq = basalt::prefill::mmq;
     bool ok = true;
+    const size_t before = device_bytes_;
     alloc_to_ = &sc.dev;
     pin_to_ = &sc.pinned;
     auto f = [&](int64_t n) { return (float*) alloc((size_t) n * 4, ok); };
@@ -15,8 +16,10 @@ bool Session::build_scratch(Scratch& sc, std::string& err) {
     sc.iscore = f(pools * kIdxRows);
     sc.iidx_meta = (int32_t*) alloc((size_t) kIdxRows * 3 * 4, ok);
     sc.pos_d = (int32_t*) alloc(16, ok);
-    if (ok && cudaMallocHost((void**) &sc.pos_h, 16) == cudaSuccess) sc.pinned.push_back(sc.pos_h);
-    else ok = false;
+    if (ok && cudaMallocHost((void**) &sc.pos_h, 16) == cudaSuccess) {
+        sc.pinned.push_back(sc.pos_h);
+        sc.host_bytes += 16;
+    } else ok = false;
     size_t attw = 0;   // the chunked attention's workspace: the largest a layer needs; zero from the start
     for (int l = 0; l < g_.n_layers; ++l) attw = std::max(attw, mla_attend_work_bytes(g_.heads[(size_t) l], max_cells(l), kMaxWindow));
     sc.attw = alloc(attw, ok);
@@ -36,22 +39,26 @@ bool Session::build_scratch(Scratch& sc, std::string& err) {
         if (cudaHostAlloc((void**) &sc.h_ids, (size_t) kLookupK * 4, kMapped) != cudaSuccess) ok = false;
         else {
             sc.pinned.push_back(sc.h_ids);
+            sc.host_bytes += (size_t) kLookupK * 4;
             if (cudaHostGetDevicePointer((void**) &sc.d_ids, sc.h_ids, 0) != cudaSuccess) ok = false;
         }
         if (cudaHostAlloc((void**) &sc.h_words, 64, kMapped) != cudaSuccess) ok = false;
         else {
             sc.pinned.push_back(sc.h_words);
+            sc.host_bytes += 64;
             sc.h_words[0] = sc.h_words[1] = 0;
             if (cudaHostGetDevicePointer((void**) &sc.d_words, sc.h_words, 0) != cudaSuccess) ok = false;
         }
         if (cudaHostAlloc((void**) &sc.stage_h, kStageInts * 4, kMapped) != cudaSuccess) ok = false;
         else {
             sc.pinned.push_back(sc.stage_h);
+            sc.host_bytes += kStageInts * 4;
             if (cudaHostGetDevicePointer((void**) &sc.stage_d, sc.stage_h, 0) != cudaSuccess) ok = false;
         }
     }
     // the prompt path's experts: two staged launches (blobs, rows and bounds), the pairs' outputs, and the quantised rows
     const size_t stride = m_.expert_stride();
+    const size_t before_staging = device_bytes_;
     for (Scratch::Staged& b : sc.stage) {
         b.blobs = (uint8_t*) alloc(stride * kStageExperts + expert_past(), ok);
         if (ok) cudaMemset(b.blobs + stride * kStageExperts, 0, expert_past());
@@ -60,15 +67,22 @@ bool Session::build_scratch(Scratch& sc, std::string& err) {
         b.w_gu = (const void**) alloc((size_t) kStageExperts * sizeof(void*), ok);
         b.w_dn = (const void**) alloc((size_t) kStageExperts * sizeof(void*), ok);
     }
+    sc.prefill_bytes = device_bytes_ - before_staging;
+    const size_t before_mmq = device_bytes_;
     sc.xq1 = alloc(mmq::q8_bytes(kLaunchRows, g_.n_latent), ok);
     sc.xq2 = alloc(mmq::q8_bytes(kLaunchRows, g_.n_ff_exp), ok);
+    sc.mmq_bytes = device_bytes_ - before_mmq;
     sc.heads_ids = (int32_t*) alloc(((size_t) max_heads_ * kAttRows + kMmqTile) * 4, ok);
     sc.heads_bounds = (int32_t*) alloc((size_t) (max_heads_ + 1) * 4, ok);
     sc.rowptr_d = (const float**) alloc(kLookupK * sizeof(void*), ok);
     {
         void* q = nullptr;
-        if (ok && cudaMallocHost(&q, kLookupK * 2 * 4) == cudaSuccess) { sc.pinned.push_back(q); sc.h_rowptr = (const float**) q; }
-        else ok = false;
+        constexpr size_t bytes = kLookupK * sizeof(void*);
+        if (ok && cudaMallocHost(&q, bytes) == cudaSuccess) {
+            sc.pinned.push_back(q);
+            sc.h_rowptr = (const float**) q;
+            sc.host_bytes += bytes;
+        } else ok = false;
     }
     // MMQ's row bounds {0, n} of a product of n rows, for every n of an attention step
     sc.bounds_tab = (int32_t*) alloc((size_t) 2 * (kAttRows + 1) * 4, ok);
@@ -78,7 +92,12 @@ bool Session::build_scratch(Scratch& sc, std::string& err) {
         basalt::core::device_copy(sc.bounds_tab, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);
     }
     if (cudaHostAlloc(&sc.h_plan, sizeof(WindowPlan), cudaHostAllocPortable) != cudaSuccess) ok = false;
-    else sc.pinned.push_back(sc.h_plan);
+    else {
+        sc.pinned.push_back(sc.h_plan);
+        sc.host_bytes += sizeof(WindowPlan);
+    }
+    sc.device_bytes = device_bytes_ - before;
+    device_bytes_ = before;
     alloc_to_ = &bufs_;
     pin_to_ = &pinned_;
     if (!ok) {
@@ -112,25 +131,29 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
     static float counted[4];   // a stand-in address the count mode hands out (nothing reads it)
     auto f = [&](int64_t n) {
         void* p = nullptr;
+        const size_t bytes = std::max<size_t>((size_t) n * 4, 16);
         if (count) {
-            *count += (std::max<uint64_t>((uint64_t) n * 4, 16) + (2ull << 20) - 1) / (2ull << 20) * (2ull << 20);
+            *count += (bytes + (2ull << 20) - 1) / (2ull << 20) * (2ull << 20);
             return counted;
         }
-        if (!ok || cudaMalloc(&p, std::max<size_t>((size_t) n * 4, 16)) != cudaSuccess) {
+        if (!ok || cudaMalloc(&p, bytes) != cudaSuccess) {
             ok = false;
             return (float*) nullptr;
         }
         b.dev.push_back(p);
+        b.device_bytes += bytes;
         return (float*) p;
     };
     auto pin = [&](int64_t n) {
         void* p = nullptr;
         if (count) return counted;
-        if (!ok || cudaMallocHost(&p, (size_t) n * 4) != cudaSuccess) {
+        const size_t bytes = (size_t) n * 4;
+        if (!ok || cudaMallocHost(&p, bytes) != cudaSuccess) {
             ok = false;
             return (float*) nullptr;
         }
         b.host.push_back(p);
+        b.host_bytes += bytes;
         return (float*) p;
     };
     auto map_pin = [&](int64_t n, float*& dev_out) {
@@ -286,6 +309,7 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
             b.dev.push_back(q);
             b.mmq_xq = q;
             b.q8_act_bytes = mmq_xq_b;
+            b.mmq_bytes += mmq_xq_b;
         }
     }
     if (ok && xq_xn_b > 0) {
@@ -294,6 +318,7 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
         else {
             b.dev.push_back(qx);
             b.xq_xn = qx;
+            b.mmq_bytes += xq_xn_b;
         }
     }
     if (ok && q8_sc_b > 0) {
@@ -303,6 +328,7 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
             b.dev.push_back(qsc);
             b.q8_sc_t = (uint16_t*) qsc;
             b.q8_sc_cap = q8_sc_b;
+            b.mmq_bytes += q8_sc_b;
         }
     }
     if (ok && prompt_mmq) {
@@ -310,6 +336,7 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
         if (cudaMalloc(&ql, basalt::prefill::mmq::q8_bytes(R, g_.n_latent)) != cudaSuccess) ok = false;
         else {
             b.dev.push_back(ql);
+            b.mmq_bytes += basalt::prefill::mmq::q8_bytes(R, g_.n_latent);
             b.xq_lat = ql;
         }
     }

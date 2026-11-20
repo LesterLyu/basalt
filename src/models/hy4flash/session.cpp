@@ -80,6 +80,7 @@ bool Session::init(std::string& err) {
             return nullptr;
         }
         bufs_.push_back(v);
+        device_bytes_ += bytes;
         return v;
     });
     // One pass per card: the first builds card 0's state in the members, set_card keeps it while the second builds
@@ -120,8 +121,12 @@ bool Session::init_card(int card, std::string& err) {
     auto f = [&](int64_t n) { return (float*) alloc((size_t) n * 4, ok); };
     auto pin = [&](size_t n) {
         void* p = nullptr;
-        if (cudaMallocHost(&p, n * 4) != cudaSuccess) ok = false;
-        else pinned_.push_back(p);
+        const size_t bytes = n * 4;
+        if (cudaMallocHost(&p, bytes) != cudaSuccess) ok = false;
+        else {
+            pinned_.push_back(p);
+            host_bytes_ += bytes;
+        }
         return (float*) p;
     };
     if (card == head) fin_ = f(kMaxWindow * E);
@@ -317,6 +322,7 @@ void Session::own_solo_graphs() {
 }
 
 void Session::store_card(CardState& a) {
+    a.device_bytes = device_bytes_; a.host_bytes = host_bytes_;
     a.stream = stream_; a.copy = copy_; a.ids_st = ids_st_; a.ra_st = ra_st_;
     a.ev = ev_; a.eng_ev = eng_ev_; a.ra_ev = ra_ev_; a.ids_ev = ids_ev_; a.ids_done = ids_done_;
     a.h_done[0] = h_done_[0]; a.h_done[1] = h_done_[1];
@@ -338,6 +344,7 @@ void Session::store_card(CardState& a) {
 }
 
 void Session::load_card(CardState& b) {
+    device_bytes_ = b.device_bytes; host_bytes_ = b.host_bytes;
     stream_ = b.stream; copy_ = b.copy; ids_st_ = b.ids_st; ra_st_ = b.ra_st;
     ev_ = b.ev; eng_ev_ = b.eng_ev; ra_ev_ = b.ra_ev; ids_ev_ = b.ids_ev; ids_done_ = b.ids_done;
     h_done_[0] = b.h_done[0]; h_done_[1] = b.h_done[1];

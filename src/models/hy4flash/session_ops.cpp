@@ -5,7 +5,11 @@
 
 namespace basalt::models::hy4flash {
 
-void* Session::alloc(size_t bytes, bool& ok) { return core::device_take(*alloc_to_, bytes, ok); }
+void* Session::alloc(size_t bytes, bool& ok) {
+    void* p = core::device_take(*alloc_to_, bytes, ok);
+    if (p) device_bytes_ += std::max<size_t>(bytes, 16);
+    return p;
+}
 
 // A prompt chunk's small inputs from the host: staged in mapped memory and copied by a kernel, so they do not wait on a copy
 // engine behind the expert ring's copies (one piece queued there holds every later copy). A window copies as before.

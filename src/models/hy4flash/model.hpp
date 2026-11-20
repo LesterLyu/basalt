@@ -61,6 +61,7 @@ public:
     model::PeerHooks* peer() const override;
     /// What each card holds of a split, for the start line (model/multi_gpu.hpp gpu_parts_line).
     std::string gpu_report(int card) const override;
+    void memory_usage(core::MemoryUsage& usage) const override;
 
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }
@@ -87,6 +88,7 @@ public:
         std::shared_ptr<core::ExpertTier> tier;
         float* h_x = nullptr;
         float* h_rows = nullptr;
+        size_t staging_bytes = 0;
     };
     SharedTier& shared_tier(int card = 0) const { return shared_tier_[(size_t) card]; }
     /// What every session's batch windows share (model/batch_driver.hpp).

@@ -397,6 +397,8 @@ bool Session::plan_cpu(int tl, int R, const std::vector<int32_t>& by_off, const 
         cpu_act_ = act;
         pinned_.push_back(cpu_rows_);
         pinned_.push_back(cpu_x_);
+        cpu_prefill_bytes_ = ((size_t) kCpuMaxRows + kRingRows) * L * sizeof(float) +
+                             (size_t) kRingRows * kernels::cpu::kNativeActBytes;
     }
     // the candidates, fewest rows first, and how many of them the priced times give the CPU
     std::vector<int> cand, cand_rows;

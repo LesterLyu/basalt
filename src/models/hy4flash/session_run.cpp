@@ -491,6 +491,7 @@ void Session::place_rope(int64_t pos0, int R) {
             return;
         }
         bufs_.push_back(p);
+        device_bytes_ += (size_t) m_.context() * 12;
         rope_dev_ = (int32_t*) p;
     }
     const int64_t from = std::min(pos0, rope_uploaded_);

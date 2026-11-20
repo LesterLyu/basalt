@@ -80,6 +80,42 @@ namespace bk = basalt::kernels;
 class Session final : public model::BatchSession {
 public:
     explicit Session(Hy4Model& m) : m_(m), g_(m.geo()) {}
+    void memory_usage(core::MemoryUsage& usage) const override {
+        for (int c = 0; c < m_.cards(); ++c) {
+            const bool active = c == card_;
+            const CardState& saved = cs_[(size_t) c];
+            const Scratch* sc = active ? sc_.get() : saved.sc.get();
+            const Bufs& big = active ? big_ : saved.big;
+            const auto* context = active ? mmq_ : saved.mmq;
+            const int dev = m_.card_device(c);
+            size_t scratch = active ? device_bytes_ : saved.device_bytes;
+            size_t mmq = big.mmq_bytes + (context ? context->allocated_bytes() : 0);
+            size_t prefill = big.device_bytes;
+            size_t host = active ? host_bytes_ : saved.host_bytes;
+            if (sc && usage.claim(sc)) {
+                scratch += sc->device_bytes - sc->prefill_bytes - sc->mmq_bytes + sc->dec.device_bytes + sc->wide.device_bytes;
+                mmq += sc->mmq_bytes + sc->dec.mmq_bytes + sc->wide.mmq_bytes;
+                prefill += sc->prefill_bytes;
+                host += sc->host_bytes + sc->dec.host_bytes + sc->wide.host_bytes;
+            }
+            const size_t ring_cap = active ? ring_cap_ : saved.ring_cap;
+            if (ring_cap > 0) prefill += expert_ring_bytes((int) ring_cap);
+            usage.device(dev, "kv_state", pk_[(size_t) c].backing());
+            usage.device(dev, "scratch", scratch);
+            usage.device(dev, "mmq_buffers", mmq);
+            usage.device(dev, "long_prefill", prefill);
+            usage.device(dev, "sampler", (active ? d_hist_len_ : saved.d_hist_len) * sizeof(int32_t));
+            usage.host["decode_workspace"] += host;
+            usage.host["prefill_activations"] += big.host_bytes;
+        }
+        dfly_.memory_usage(usage, m_.card_device(m_.head_card()));
+        usage.host["decode_workspace"] += (hist_.capacity() + picks_.capacity()) * sizeof(int32_t);
+        usage.host["prefill_activations"] += cpu_prefill_bytes_;
+        uint64_t engram = next_pf_.raw.capacity() + next_pf_.valid.capacity() * sizeof(float);
+        for (const auto& p : pf_) engram += p.raw.capacity() + p.valid.capacity() * sizeof(float);
+        usage.host["engram_workspace"] += engram;
+    }
+
     // session.cpp
     ~Session() override;
     bool init(std::string& err);
@@ -548,6 +584,8 @@ private:
     std::vector<void*>* alloc_to_ = &bufs_;   // where alloc keeps what it gives: the session's, or the shared scratch's while that is built
     std::vector<void*>* pin_to_ = &pinned_;
     std::shared_ptr<Scratch> sc_;
+    size_t device_bytes_ = 0;
+    size_t host_bytes_ = 0, cpu_prefill_bytes_ = 0;
     float *X_ = nullptr, *Xn_ = nullptr, *coef_ = nullptr, *hcws_ = nullptr;
     float *e_ = nullptr, *cur_ = nullptr, *xn_ = nullptr, *attn_ = nullptr, *attn_raw_ = nullptr, *mlp_ = nullptr, *mlp2_ = nullptr, *fin_ = nullptr;
     float *qa_ = nullptr, *qan_ = nullptr, *q_ = nullptr, *kvraw_ = nullptr, *qabs_ = nullptr, *qcur_ = nullptr, *olat_ = nullptr, *vout_ = nullptr, *gate_ = nullptr;
@@ -676,6 +714,7 @@ private:
     // current, so every launch runs on the device that owns the buffers it reads. Everything else is host state, or
     // per-layer state both cards index by the global layer.
     struct CardState {
+        size_t device_bytes = 0, host_bytes = 0;
         cudaStream_t stream = nullptr, copy = nullptr, ids_st = nullptr, ra_st = nullptr;
         cudaEvent_t ev = nullptr, eng_ev = nullptr, ra_ev = nullptr, ids_ev = nullptr, ids_done = nullptr, h_done[2] = {nullptr, nullptr};
         std::shared_ptr<Scratch> sc;

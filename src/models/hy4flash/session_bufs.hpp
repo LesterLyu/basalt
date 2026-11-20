@@ -58,6 +58,7 @@ static_assert(sizeof(WidePut) <= 4 * 4 * kPutWordsWide, "a batch window's plan f
 // slots lent to them).
 struct Bufs {
     int rows = 0, arows = 0, steps = 0;   // the chunk's rows, the rows of an attention step, and the steps of a chunk
+    size_t device_bytes = 0, host_bytes = 0, mmq_bytes = 0;
     std::vector<void*> dev, host;
     float *X = nullptr, *Xn = nullptr, *coef = nullptr, *hcws = nullptr, *e = nullptr, *cur = nullptr, *xn = nullptr, *attn = nullptr,
           *attn_raw = nullptr, *mlp = nullptr, *mlp2 = nullptr, *qa = nullptr, *qan = nullptr, *q = nullptr, *kvraw = nullptr,
@@ -105,6 +106,7 @@ struct Scratch {
     // the mapped staging of a prompt chunk's small inputs (prompts read one at a time)
     int32_t *stage_h = nullptr, *stage_d = nullptr;
     size_t stage_at = 0;
+    size_t device_bytes = 0, host_bytes = 0, prefill_bytes = 0, mmq_bytes = 0;
     std::vector<void*> dev, pinned;
     float *iscore = nullptr, *ex_rows = nullptr;
     int32_t *iidx_meta = nullptr, *pos_d = nullptr, *pos_h = nullptr, *heads_ids = nullptr, *heads_bounds = nullptr, *bounds_tab = nullptr;
