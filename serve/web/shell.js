@@ -14,7 +14,12 @@ const BTShell = (function () {
   function viewOf(pathname) { return /(^|\/)api-monitor\/?$/.test(pathname) ? "requests" : "console"; }
 
   function show(name, focus) {
-    if (name === current) return;
+    if (name === current) {
+      const view = BTViews[name];
+      if (view.route) view.route();
+      BTBar.refresh();
+      return;
+    }
     const was = current && BTViews[current];
     if (was) was.stop();
     for (const other of Object.keys(VIEWS)) if (other !== name) parts(other).forEach(el => { el.hidden = true; });
@@ -52,6 +57,7 @@ const BTShell = (function () {
     });
     document.addEventListener("click", onClick);
     window.addEventListener("popstate", () => show(viewOf(location.pathname), true));
+    window.addEventListener("hashchange", () => show(viewOf(location.pathname), false));
     show(viewOf(location.pathname), false);
   }
   return { init, viewOf, show, go, current: () => current };

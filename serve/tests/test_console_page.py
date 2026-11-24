@@ -80,7 +80,7 @@ NODE = shutil.which("node")
 # app.js run in node over a stub DOM, returning what its pane builders draw for the inputs on stdin
 HARNESS = r"""
 const fs = require("fs"), vm = require("vm"), { TextDecoder } = require("util");
-const unwrap = src => src.replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");   // the view's code at the top level, as the page contract reads it
+const unwrap = src => src.replace(/\r\n/g, "\n").replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");   // the view's code at the top level, as the page contract reads it
 const unwrapApp = app => ["console-kit.js", "console-panes.js", "app.js"].map(f => unwrap(fs.readFileSync(app.replace(/app\.js$/, f), "utf8"))).join("\n");   // the three files, as one scope
 const el = () => new Proxy(function () {}, {
   get: (t, k) => k === "classList" ? { toggle() {}, add() {}, remove() {} } : ["style", "dataset"].includes(k) ? {}
@@ -112,6 +112,13 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
     slot: Object.values(slotSections(input.slot, [], input.reqs, "full")).join(""),
     card: slotCard(input.slot, [], input.reqs, 100, "full", { draft: true, hit: true, cols: "1fr" }),
     gpu: gpuDetail(input.gpu),
+    vramSplit: vramSplit(input.gpu, 455),
+    gpuAllocations: gpuAllocations(input.gpu.vram_breakdown),
+    ramAllocations: ramAllocations({ engine_allocations: { resident_experts: 2 ** 30, pinned_experts: 2 ** 29, vision_weights: 2 ** 28 },
+      processes: { engine: { rss: 2 ** 31 } } }),
+    devices: devicesSummary({ state: "reading", prefill_tok_s_mean: 1900 },
+      [{ decode_tok_s: 52.4, drafts_offered: 100, drafts_accepted: 67, hit_rate: .817 }],
+      [{ state: "generation", is_processing: true, tok_s: 61.5 }], {}, "Reading", ""),
     split: splitCells([["VRAM", "", 0.9, "t0"], ["CPU", "", 0.1, "t2"]], 10),
     empty: splitCells([["VRAM", "", null, "t0"], ["CPU", "", null, "t2"]], 4),
     down: slotsDown(2),
@@ -160,6 +167,26 @@ class MissingFieldsHide(unittest.TestCase):
         for gone in ("SM clock", "Memory clock", "Host → GPU", "Experts held", "Throttling"):
             self.assertNotIn(gone, out["gpu"])
 
+    def test_vram_bar_uses_live_expert_allocation_after_a_loan(self):
+        GiB = 2 ** 30
+        gpu = {**self.gpu, "mem_used": 20 * GiB, "mem_total": 32 * GiB,
+               "vram_parts": {"experts": 19 * GiB, "other": GiB},
+               "vram_breakdown": {"components": {"experts": 0, "kv_state": GiB}}}
+        out = self.draw(self.slot, gpu)["vramSplit"]
+        self.assertNotIn("Experts", out)
+        self.assertIn('title="KV 1.0 GiB"', out)
+        self.assertIn('title="Other 19.0 GiB"', out)
+        self.assertIn('title="Free 12.0 GiB"', out)
+
+    def test_device_allocations_include_live_engine_details(self):
+        gpu = {**self.gpu, "vram_breakdown": {"components": {"weights": 2 ** 30, "dfly": 2 ** 29},
+                                               "unattributed": 0}}
+        out = self.draw(self.slot, gpu)
+        for shown in ("Model weights", "DFly", "512.0 MiB", "Unattributed"):
+            self.assertIn(shown, out["gpuAllocations"])
+        for shown in ("Resident experts", "CUDA-registered experts", "Vision weights", "768.0 MiB"):
+            self.assertIn(shown, out["ramAllocations"])
+
     def test_each_lights_up_when_its_field_arrives(self):
         slot = {**self.slot, "started": 1, "path": "/v1/messages", "prompt_ms": 310.0, "accept_pos": [0.9, 0.5],
                 "drafts_offered": 40, "drafts_accepted": 30, "draft_len": 2.0,
@@ -197,6 +224,11 @@ class MissingFieldsHide(unittest.TestCase):
         self.assertEqual(out["headline"], "d")                           # a follow-up that read 36 tokens has no read rate
         self.assertEqual(out["best"], "d")                               # no best from the server: the fastest real read listed
         self.assertEqual(out["serverBest"], "s")
+
+    def test_devices_shows_live_decode_and_prefill_together(self):
+        summary = self.draw(self.slot, self.gpu)["devices"]
+        for shown in ("Decode", "61.5", "last draft accept 67%", "Prefill", "1,900", "VRAM hit", "81.7%", "Engine", "Reading"):
+            self.assertIn(shown, summary)
 
 @unittest.skipUnless(NODE, "needs node")
 class RequestsByModel(unittest.TestCase):
@@ -302,7 +334,7 @@ class LoadControls(unittest.TestCase):
     def test_asleep_and_parked_models(self):
         script = r"""
 const fs = require("fs"), vm = require("vm"), { TextDecoder } = require("util");
-const unwrap = src => src.replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");   // the view's code at the top level, as the page contract reads it
+const unwrap = src => src.replace(/\r\n/g, "\n").replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");   // the view's code at the top level, as the page contract reads it
 const unwrapApp = app => ["console-kit.js", "console-panes.js", "app.js"].map(f => unwrap(fs.readFileSync(app.replace(/app\.js$/, f), "utf8"))).join("\n");   // the three files, as one scope
 function makeEl(tag = "div") {
   const classes = new Set(), attrs = {};
@@ -525,7 +557,7 @@ class LogStreamAndLevels(unittest.TestCase):
     def test_empty_log_frames_and_err_level_handling(self):
         script = r"""
 const fs = require("fs"), vm = require("vm"), { TextDecoder, TextEncoder } = require("util");
-const unwrap = src => src.replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");   // the view's code at the top level, as the page contract reads it
+const unwrap = src => src.replace(/\r\n/g, "\n").replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");   // the view's code at the top level, as the page contract reads it
 const unwrapApp = app => ["console-kit.js", "console-panes.js", "app.js"].map(f => unwrap(fs.readFileSync(app.replace(/app\.js$/, f), "utf8"))).join("\n");   // the three files, as one scope
 function makeEl(tag = "div") {
   const classes = new Set();
@@ -703,7 +735,7 @@ ctx.run().then(o => process.stdout.write(JSON.stringify(o)));
             self.skipTest("needs node")
         script = r"""
 const fs = require("fs"), vm = require("vm"), { TextDecoder } = require("util");
-const unwrap = src => src.replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");   // the view's code at the top level, as the page contract reads it
+const unwrap = src => src.replace(/\r\n/g, "\n").replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");   // the view's code at the top level, as the page contract reads it
 const unwrapApp = app => ["console-kit.js", "console-panes.js", "app.js"].map(f => unwrap(fs.readFileSync(app.replace(/app\.js$/, f), "utf8"))).join("\n");   // the three files, as one scope
 const els = new Map();
 const makeEl = () => {
@@ -752,7 +784,7 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
   const GiB = 1024 ** 3;
   drawHw({ gpus: [], cpu: 25, cpu_ccd: [42.4, null, 0], ram_used: 60 * GiB, ram_total: 64 * GiB,
     ram_parts: { experts: 20 * GiB, other: 40 * GiB, page_cache: 16 * GiB } }, { gpus: [], cpu_name: "Test" }, { gpus: [] }, {});
-  globalThis.out = { tab, apiKey: apiKey(), hwHtml: $("#p-hw").innerHTML };`, ctx);
+  globalThis.out = { tab, apiKey: apiKey(), hwHtml: $("#hardware").innerHTML };`, ctx);
 process.stdout.write(JSON.stringify(ctx.out));
 """
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:

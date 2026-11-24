@@ -346,15 +346,31 @@ function drawWeights(eng, wmap) {
   $("#exp-map").title = BTI18N.t('experts.weightsMapTitle');
 }
 
-/* ---- tabs: Requests | Stats | Slots | Hardware | Logs (keys 1-5 and L; #tab=req|stats|slots|hw|logs opens one) ---- */
+/* ---- Overview and Devices; the Overview tabs are Requests, Slots and Logs ---- */
 const TABS = ["req", "stats", "slots", "hw", "logs"];
-const fromHash = (/tab=(\w+)/.exec(location.hash) || [])[1];
-let tab = (t => TABS.includes(t) ? t : "req")(fromHash || storeGet("basalt.tab3"));
-function setTab(t) {
-  if (!TABS.includes(t)) return;
-  tab = t; storeSet("basalt.tab3", tab);
-  draw(); drawPanes();
+const isOverviewTab = t => t !== "hw" && TABS.includes(t);
+const savedTab = storeGet("basalt.tab3");
+let overviewTab = storeGet("basalt.overviewTab");
+if (!isOverviewTab(overviewTab)) overviewTab = isOverviewTab(savedTab) ? savedTab : "req";
+function linkedTab() {
+  if (location.hash === "#devices") return "hw";
+  if (location.hash === "#overview") return overviewTab;
+  const t = (/^#tab=(\w+)$/.exec(location.hash) || [])[1];
+  return TABS.includes(t) ? t : null;
 }
+let tab = linkedTab() || overviewTab;
+if (isOverviewTab(tab)) overviewTab = tab;
+function setTab(t, updateHash = true) {
+  if (!TABS.includes(t)) return;
+  if (updateHash && (t === "hw") !== (tab === "hw")) location.hash = t === "hw" ? "#devices" : "#overview";
+  tab = t;
+  if (isOverviewTab(tab)) overviewTab = tab;
+  storeSet("basalt.tab3", tab);
+  storeSet("basalt.overviewTab", overviewTab);
+  draw(); drawPanes();
+  scheduleHotspots();
+}
+function route() { setTab(linkedTab() || overviewTab, false); }
 $("#tabs").addEventListener("click", e => { const b = e.target.closest("button[data-t]"); if (b) setTab(b.dataset.t); });
 const onKey = e => {
   if (e.target.closest("input, textarea, .top") || e.metaKey || e.ctrlKey || e.altKey) return;
@@ -363,19 +379,21 @@ const onKey = e => {
   else if (k === "l") setTab("logs");
 };
 $("#ticker").addEventListener("click", () => setTab("logs"));
-function drawTabs(live, reqs, slots, total, G) {
+function drawTabs(live, reqs, slots, total) {
   const n = live.queued || 0, active = slots.filter(s => s.is_processing).length;
   // while a slot runs, busy over all; otherwise the slot count, in grey
   const T = [["req", BTI18N.t('tabs.requests'), n ? BTI18N.t('tabs.queuedBadge', { n }) : reqs.length ? String(reqs.length) : "", n ? "hot" : ""],
     ["stats", BTI18N.t('tabs.stats'), "", ""],
     ["slots", BTI18N.t('tabs.slots'), active ? (total > 1 ? BTI18N.t('tabs.activeOf', { active, total }) : BTI18N.t('tabs.oneActive')) : total > 1 ? "" : BTI18N.t('tabs.oneSlot'), active ? "hot" : ""],
-    ["hw", BTI18N.t('tabs.hardware'), G.length ? BTI18N.t(G.length === 1 ? 'tabs.gpuOne' : 'tabs.gpus', { n: G.length }) : "", ""],
     ["logs", BTI18N.t('tabs.logs'), warnCount ? BTI18N.t('tabs.warnBadge', { n: warnCount }) : logCount ? fmt(logCount) : "", warnCount ? "warn" : ""]];
   html($("#tabs"), T.map(t => `<button type="button" role="tab" data-t="${t[0]}" aria-selected="${t[0] === tab}">`
     + `<span>${esc(t[1])}</span>${t[2] ? `<em class="${t[3]}">${esc(t[2])}</em>` : ""}</button>`).join(""));
   $("#tabs").lastElementChild.title = warnCount ? BTI18N.t('tabs.logLinesWarnings', { n: fmt(logCount), warnings: warnCount }) : BTI18N.t('tabs.logLines', { n: fmt(logCount) });
 }
 function drawPanes() {
+  const devices = tab === "hw";
+  $(".hero").hidden = devices;
+  $(".panel").hidden = devices;
   TABS.forEach(t => { $(`#p-${t}`).hidden = t !== tab; });
   $("#lfilter").hidden = tab !== "logs"; if (tab !== "logs") $("#jump").hidden = true;
   if (tab === "logs" && follow) logEl.scrollTop = logEl.scrollHeight;   // a hidden log cannot scroll; catch up when shown
@@ -416,7 +434,7 @@ const vramRow = g => `<div class="sb-met">${sbRow(esc(BTI18N.t('hardware.vram'))
 function sbGpu(g, h, name, short, foot) {
   return `<div class="gpu"><div class="gh" title="${esc(name)}"><span class="gn">${esc(short || name)}</span><span class="gm">${gpuMeta(g)}</span></div>`
     + vramRow(g) + `<div class="gch">${sbLoad(tail(h.util), g.util)}${sbPower(tail(h.power), g.power, g.power_limit)}${sbTemp(tail(h.temp), g.temp)}</div>`
-    + (foot ? `<div class="gfoot" title="${esc(BTI18N.t('hardware.gpuFootTitle'))}">${foot}</div>` : "") + `</div>`;
+    + (foot ? `<div class="gfoot" title="${esc(BTI18N.t('hardware.gpuFootTitle'))}">${foot}</div>` : "") + gpuAllocations(g.vram_breakdown) + `</div>`;
 }
 function sbTable(G, H, names) {
   let h = `<div class="sb-tbl"><div class="h l">${esc(BTI18N.t('hardware.thGpu'))}</div><div class="h">${esc(BTI18N.t('hardware.thLoad'))}</div><div class="h">${esc(BTI18N.t('hardware.thVramGib'))}</div><div class="h">${esc(BTI18N.t('hardware.thPowerW'))}</div><div class="h">${esc(BTI18N.t('hardware.thTempC'))}</div><div class="h">${esc(BTI18N.t('hardware.thLink'))}</div>`;
@@ -461,14 +479,55 @@ function labelledBar(parts, T, px) {
 const VP = () => [["experts", BTI18N.t('ui.experts'), "var(--t-vram)"], ["kv", "KV", "var(--glass)"], ["other", BTI18N.t('ui.other'), "var(--fg-2)"]];
 function vramSplit(g, px) {
   const v = g.vram_parts, T = g.mem_total || 1;
-  if (!v) return bar(g.mem_used / T);
-  const parts = VP().filter(p => v[p[0]] > 0).map(p => [p[1], p[2], v[p[0]]]).concat([[BTI18N.t('hardware.free'), "var(--basalt-800)", Math.max(0, T - g.mem_used)]]);
+  const b = g.vram_breakdown?.components || {};
+  const bound = (value, limit) => Math.max(0, Math.min(value, limit));
+  const used = bound(g.mem_used || 0, T);
+  const liveExperts = num(b.experts) || num(b.expert_helper);
+  if (!v && !liveExperts && !num(b.kv_state)) return bar(used / T);
+  const experts = bound(liveExperts ? (b.experts || 0) + (b.expert_helper || 0) : v?.experts || 0, used);
+  const kv = bound(b.kv_state ?? v?.kv ?? 0, used - experts);
+  const bytes = {experts, kv, other: used - experts - kv};
+  const parts = VP().filter(p => bytes[p[0]] > 0).map(p => [p[1], p[2], bytes[p[0]]]).concat([[BTI18N.t('hardware.free'), "var(--basalt-800)", T - used]]);
   return labelledBar(parts, T, px);
 }
 const mb = v => num(v) ? v >= 1000 ? `${(v / 1000).toFixed(1)} GB/s` : `${Math.round(v)} MB/s` : "-";
 // stat cells: label above value, in a grid; a cell whose field is missing is left out
 const cells = rows => `<dl class="cells">${rows.filter(Boolean).map(r => `<div${r[2] ? ` title="${esc(r[2])}"` : ""}><dt>${r[0]}</dt><dd>${r[1]}</dd></div>`).join("")}</dl>`;
 const when = (v, row) => v == null ? null : row;
+const VRAM_ALLOCATIONS = {weights: "Model weights", experts: "Expert cache", expert_helper: "Expert helper",
+  kv_state: "KV cache & state", scratch: "Scratch", mmq_buffers: "MMQ buffers", dense_prefill: "Dense prefill",
+  long_prefill: "Prefill workspace", dspark: "DSpark", mtp: "MTP", dfly: "DFly", vision: "Vision workspace",
+  sampler: "Sampler cache", system_reserved: "System reserved", other_apps: "Other apps"};
+const RAM_ALLOCATIONS = {resident_experts: "Resident experts", expert_homes: "Evicted / borrowed experts",
+  checkpoints: "Conversation checkpoints", expert_swap_workspace: "Expert swap workspace", expert_hotspots: "Expert hotspot counters",
+  expert_prefetch: "Expert prefetch ring", expert_staging: "Expert upload staging", prefill_activations: "Prefill activations",
+  embedding_weights: "Token embedding weights", embedding_workspace: "Token embedding staging", engram_workspace: "Engram buffers",
+  engram_reader: "Engram row cache & I/O", vision_weights: "Vision weights", vision_workspace: "Image buffers",
+  decode_workspace: "Decode CPU buffers"};
+const allocationRows = rows => `<dl class="allocation-rows">${rows.filter(([, n]) => num(n)).map(([label, n]) =>
+  `<div><dt>${esc(label)}</dt><dd>${n >= 1024 ** 3 ? `${gib(n)} GiB` : `${fmt(n / 1024 ** 2, 1)} MiB`}</dd></div>`).join("")}</dl>`;
+const namedAllocations = (labels, parts) => Object.entries(labels).map(([key, label]) => [label, parts[key]]);
+function gpuAllocations(b) {
+  if (!b) return "";
+  const rows = namedAllocations(VRAM_ALLOCATIONS, b.components || {});
+  rows.push(["Unattributed", b.unattributed]);
+  return `<section class="vb"><h4>VRAM breakdown</h4>${allocationRows(rows)}` +
+    (b.pending_engine ? `<p class="hint">Waiting for engine allocations.</p>` : "") + `</section>`;
+}
+function ramAllocations(b) {
+  const parts = b?.engine_allocations || {}, ps = b?.processes || {}, engine = ps.engine || {};
+  const rows = namedAllocations(RAM_ALLOCATIONS, parts).filter(([, n]) => num(n));
+  const total = rows.reduce((sum, [, n]) => sum + n, 0);
+  const outside = rows.length && num(engine.rss) ? Math.max(0, engine.rss - total) : null;
+  const detail = [["CUDA-registered experts", parts.pinned_experts], ["OS-locked experts", parts.locked_experts]];
+  const tracked = rows.length ? `<div class="blk"><h4>Engine allocations</h4>${allocationRows(rows)}` +
+    (detail.some(([, n]) => num(n)) ? `<div class="allocation-subset">${allocationRows(detail)}<p class="hint">Included in resident experts.</p></div>` : "") +
+    `</div>` : "";
+  const working = [["Inference engine", engine.rss], ["API server", ps.server?.rss], ["Vision process", ps.vision?.rss],
+    ["Engine peak working set", engine.peak_rss], ["Engine private commit", engine.private_commit],
+    ["Outside tracked allocations (estimate)", outside]];
+  return tracked + (working.some(([, n]) => num(n)) ? `<div class="blk"><h4>Process RAM</h4>${allocationRows(working)}</div>` : "");
+}
 function gpuDetail(g) {
   const sm = g.sm_clock, mem = g.mem_clock, h2d = g.h2d_gbps, held = g.expert_slots, thr = g.throttle;
   return cells([when(sm, [esc(BTI18N.t('hardware.smClock')), `${fmt(sm)} <span class="u">MHz</span>`]), when(mem, [esc(BTI18N.t('hardware.memoryClock')), `${fmt(mem)} <span class="u">MHz</span>`]),
@@ -480,11 +539,31 @@ function gpuDetail(g) {
 function gpuRich(g, h, name, cls) {
   return `<div class="gpu ${cls}"><div class="gh"><span class="gn">${esc(name)}</span><span class="gm">${gpuMeta(g)}</span></div>`
     + `<div class="gch3">${sbLoad(tail(h.util), g.util)}${sbPower(tail(h.power), g.power, g.power_limit)}${sbTemp(tail(h.temp), g.temp)}</div>`
-    + `<section class="vb"><h4>${esc(BTI18N.t('hardware.vram'))} <span>${gib(g.mem_used)} / ${gib(g.mem_total)} GiB</span></h4>${vramSplit(g, cls === "one" ? 960 : 455)}</section>${gpuDetail(g)}</div>`;
+    + `<section class="vb"><h4>${esc(BTI18N.t('hardware.vram'))} <span>${gib(g.mem_used)} / ${gib(g.mem_total)} GiB</span></h4>${vramSplit(g, cls === "one" ? 960 : 455)}</section>`
+    + gpuAllocations(g.vram_breakdown) + gpuDetail(g) + `</div>`;
 }
 function gpuFoot(g) {
   const sm = g.sm_clock, h2d = g.h2d_gbps, held = g.expert_slots;
   return [num(sm) ? `${fmt(sm)} MHz` : "", num(h2d) ? `${h2d} GB/s` : "", num(held) ? big(held) : ""].filter(Boolean).join(" · ");
+}
+function devicesSummary(live, reqs, slots, eng, state, detail) {
+  const rd = reqs.find(r => num(r.decode_tok_s)), rp = reqs.find(realRead);
+  const decoding = slots.filter(s => s.is_processing && s.state === "generation" && num(s.tok_s) && s.tok_s > 0);
+  const decode = live.state === "generating" && live.tok_s > 0 ? live.tok_s :
+    decoding.length ? decoding.reduce((rate, s) => rate + s.tok_s, 0) : null;
+  const reading = live.state === "reading" || slots.some(s => s.is_processing && s.state === "prefill");
+  const prefill = reading && live.prefill_tok_s_mean > 0 ? live.prefill_tok_s_mean : null;
+  const accepted = rd?.drafts_offered > 0 && num(rd.drafts_accepted)
+    ? `Draft accept ${Math.round(100 * rd.drafts_accepted / rd.drafts_offered)}%` : "";
+  const full = !eng.spill && eng.expert_total > 0 && eng.expert_slots >= eng.expert_total;
+  const lookup = reqs.find(r => num(r.hit_rate)), hit = full ? 1 : lookup?.hit_rate;
+  const rate = (value, dp) => num(value) ? `${fmt(value, dp)}<small>tok/s</small>` : "-";
+  const metric = (label, value, note, active = false) => `<div class="${active ? "active" : ""}"><span class="k">${label}</span><b class="v">${value}</b><p class="sub">${note}</p></div>`;
+  return metric("Decode", rate(decode ?? rd?.decode_tok_s, 1), decode != null
+    ? ["Live", accepted && `last ${accepted.toLowerCase()}`].filter(Boolean).join(" · ") : accepted || (rd ? "Last request" : ""), decode != null)
+    + metric("Prefill", rate(prefill ?? (rp && readRate(rp))), prefill != null ? "Live" : rp ? "Last read" : "", prefill != null)
+    + metric("VRAM hit", num(hit) ? `${(hit * 100).toFixed(1)}%` : "-", full ? "All experts in VRAM" : lookup ? "Last request" : "")
+    + `<div><span class="k">Engine</span><b class="engine-phase" title="${esc(detail)}">${esc(state)}</b></div>`;
 }
 function drawHw(hw, st, hist, eng) {
   gid = 0;
@@ -503,13 +582,13 @@ function drawHw(hw, st, hist, eng) {
   const held = num(eng.expert_slots) && num(eng.expert_total) && eng.expert_total > 0 ? `${fmt(Math.min(eng.expert_slots, eng.expert_total))} <span class="u">of ${fmt(eng.expert_total)}</span>` : null;
   // four blocks spread over the column's height, so a block without its pending rows leaves no hole
   const sys = `<div class="blk"><h4 title="${esc(st.cpu_name || "")}">${esc(shortCpu(st.cpu_name) || "CPU")} <span>${num(hw.cpu) ? `${Math.round(hw.cpu)}%` : ""}</span></h4>${ccd}</div>`
-    + `<div class="blk"><h4>RAM <span>${gib(hw.ram_used)} / ${gib(hw.ram_total)} GiB</span></h4>${ram}</div>`
+    + `<div class="blk"><h4>RAM <span>${gib(hw.ram_used)} / ${gib(hw.ram_total)} GiB</span></h4>${ram}</div>` + ramAllocations(hw.ram_breakdown)
     + `<div class="blk"><div class="srow"><span>${esc(BTI18N.t('hardware.read'))}</span>${disk}<b>${num(hw.disk_read_mb) ? hw.disk_read_mb.toFixed(1) : "-"} <span class="u">MB/s</span></b></div></div>`
     + cells([R ? [esc(BTI18N.t('hardware.pageCache')), `${gib(R.page_cache)} <span class="u">GiB</span>`] : null,
       when(bw, [esc(BTI18N.t('hardware.ramBandwidth')), `${bw} <span class="u">GB/s</span>`]), held ? [esc(BTI18N.t('hardware.expertsInVram')), held, BTI18N.t('hardware.expertsHeldInVram')] : null, [esc(BTI18N.t('hardware.uptime')), esc(uptime())],
       [esc(BTI18N.t('hardware.driver')), st.driver ? `${esc(st.driver)} <span class="u">CUDA ${esc(st.cuda || "-")}</span>` : "-"],
       eng.version ? ["Basalt", `${esc(eng.version)}${commit ? ` <span class="u">${esc(commit)}</span>` : ""}`] : null]);
-  html($("#p-hw"), `<div class="hw"><div class="hw-g">${gpus}</div><div class="hw-s">${sys}</div></div>`);
+  html($("#hardware"), `<div class="hw"><div class="hw-g">${gpus}</div><div class="hw-s">${sys}</div></div>`);
 }
 
 /* ---- the no-model screen saver: a field of basalt column tops seen from above, on its own. A soft band of light crosses it every ~40 s,
@@ -592,12 +671,134 @@ function draw() {
   saver(none);
   drawHero(live, hist, reqs, M.best || {}, slots, total);
   if (!none) drawExperts(eng, reqs[0], Math.max(0, ((M.hardware || {}).gpus || []).length - 1));
-  drawTabs(live, listed, slots, total, (M.hardware || {}).gpus || []);
+  drawTabs(live, listed, slots, total);
   // only the open pane is drawn; the others are drawn when opened
   if (tab === "req") drawReq(live, listed, total);
   else if (tab === "stats") drawStats(live, reqs);
   else if (tab === "slots") drawSlots(slots, slots.map(s => tail((hist.slot_tok_s || [])[s.id])), reqs, total);
-  else if (tab === "hw") drawHw(M.hardware || {}, M.hardware_static || {}, hist, eng);
+  else if (tab === "hw") {
+    const phase = live.phase || "";
+    const label = phase === "thinking" ? BTI18N.t("state.thinking")
+      : phase === "answering" ? BTI18N.t("state.answering")
+      : phase.startsWith("writing a tool call") || phase === "tool call complete" ? BTI18N.t("state.toolCall")
+      : BTI18N.stateLabel(live.state);
+    html($("#devices-summary"), devicesSummary(live, reqs, slots, eng, label, phase));
+    drawHw(M.hardware || {}, M.hardware_static || {}, hist, eng);
+  }
+}
+
+/* ---- opt-in route counters, independent of inference and the log feed ---- */
+let hotspot = null, hotspotBusy = false;
+const hotspotButtons = ["toggle", "reset", "copy", "csv", "md"];
+function hotspotLimit() {
+  const value = $("#hotspot-limit").value;
+  if (value === "all") return null;
+  const n = Number(value === "custom" ? $("#hotspot-custom-limit").value : value);
+  return clamp(Number.isFinite(n) ? Math.floor(n) : 100, 1, hotspot?.layers * hotspot?.experts || 100000);
+}
+try {
+  const saved = JSON.parse(localStorage.getItem("basalt.hotspot-view") || "null");
+  if (saved && ["25", "100", "500", "1000", "all", "custom"].includes(saved.limit)) {
+    $("#hotspot-limit").value = saved.limit;
+    if (Number.isInteger(saved.custom) && saved.custom > 0) $("#hotspot-custom-limit").value = saved.custom;
+  }
+} catch (_) { /* browser storage may be unavailable */ }
+$("#hotspot-custom-limit").hidden = $("#hotspot-limit").value !== "custom";
+function drawHotspots() {
+  const supported = !!hotspot?.supported;
+  text($("#hotspot-state"), supported ? hotspot.recording ? "Recording" : hotspot.decode.length ? "Paused" : "Off" : "Unavailable");
+  text($("#hotspot-toggle"), hotspot?.recording ? "Pause recording" : hotspot?.decode?.length ? "Resume recording" : "Start recording");
+  for (const id of hotspotButtons) $("#hotspot-" + id).disabled = !supported || hotspotBusy;
+  if (!supported) {
+    text($("#hotspot-note"), hotspot?.reason || "Load a supported engine to record hotspots.");
+    html($("#hotspot-table"), "");
+    return;
+  }
+  const rows = ExpertHotspotReport.rows(hotspot, $("#hotspot-phase").value);
+  const total = rows.reduce((a, r) => a + r.count, 0), active = rows.filter(r => r.count), shown = ExpertHotspotReport.selected(rows, hotspotLimit());
+  text($("#hotspot-note"), `${hotspot.model} · ${fmt(total)} evaluated routes · ${fmt(active.length)} active experts · showing ${fmt(shown.length)} of ${fmt(active.length)} · zero-based IDs`);
+  html($("#hotspot-table"), shown.length ? '<table><thead><tr><th>Rank</th><th>Layer</th><th>Expert</th><th>Count</th><th>Layer-relative</th><th>Gate/up · Down</th></tr></thead><tbody>' +
+    shown.map(r => `<tr><td>${r.rank}</td><td>${r.layer}</td><td>${r.expert}</td><td>${fmt(r.count)}</td><td>${r.relative.toFixed(2)}×</td><td>${esc(r.gate_up)} · ${esc(r.down)}</td></tr>`).join("") + '</tbody></table>' : "");
+}
+async function hotspotRequest(action = "status") {
+  if (hotspotBusy) return null;
+  hotspotBusy = true;
+  for (const id of hotspotButtons) $("#hotspot-" + id).disabled = true;
+  try {
+    const model = M?.engine?.model;
+    const url = "api/expert-hotspots" + (action === "status" && model ? `?model=${encodeURIComponent(model)}` : "");
+    const r = await fetch(url, action === "status" ? {headers: authHeaders()}
+      : {method: "POST", headers: authHeaders(), body: JSON.stringify({action, model})});
+    const result = await r.json();
+    if (!r.ok) throw new Error(result.error?.message || `HTTP ${r.status}`);
+    hotspot = result;
+    return result;
+  } catch (e) {
+    hotspot = {supported: false, reason: e.message};
+    return null;
+  } finally { hotspotBusy = false; drawHotspots(); }
+}
+$("#expert-hotspots").addEventListener("toggle", scheduleHotspots);
+$("#hotspot-toggle").onclick = () => hotspotRequest(hotspot?.recording ? "pause" : "start");
+$("#hotspot-reset").onclick = () => hotspotRequest("reset");
+$("#hotspot-phase").onchange = drawHotspots;
+function saveHotspotLimit() {
+  try { localStorage.setItem("basalt.hotspot-view", JSON.stringify({limit: $("#hotspot-limit").value,
+    custom: Number($("#hotspot-custom-limit").value)})); } catch (_) { /* keep the in-page choice */ }
+}
+function changeHotspotLimit() {
+  const custom = $("#hotspot-limit").value === "custom";
+  $("#hotspot-custom-limit").hidden = !custom;
+  if (custom) $("#hotspot-custom-limit").value = hotspotLimit();
+  saveHotspotLimit();
+  drawHotspots();
+}
+$("#hotspot-limit").onchange = changeHotspotLimit;
+$("#hotspot-custom-limit").onchange = changeHotspotLimit;
+$("#hotspot-custom-limit").oninput = () => {
+  if ($("#hotspot-custom-limit").value && $("#hotspot-custom-limit").validity.valid) {
+    saveHotspotLimit(); drawHotspots();
+  }
+};
+async function copyHotspots() {
+  if (!hotspot?.supported) return;
+  // Copy the visible snapshot without an intervening fetch, keeping the click's clipboard permission.
+  const s = hotspot, phase = $("#hotspot-phase").value, limit = hotspotLimit();
+  const body = ExpertHotspotReport.markdown(s, phase, $("#hotspot-label").value.trim(), limit);
+  const button = $("#hotspot-copy");
+  let copied = false;
+  try { await navigator.clipboard.writeText(body); copied = true; } catch (_) { /* plain HTTP or clipboard blocked */ }
+  if (!copied) {
+    const focus = document.activeElement, area = document.createElement("textarea");
+    area.value = body; area.readOnly = true; area.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0";
+    document.body.append(area); area.select();
+    try { copied = document.execCommand("copy"); } catch (_) { /* export remains available */ }
+    area.remove(); focus?.focus({preventScroll: true});
+  }
+  text(button, copied ? "Copied" : "Copy failed");
+  button.title = copied ? "Copied the selected view and row count as Markdown." : "Clipboard unavailable. Use Export Markdown.";
+  setTimeout(() => text(button, "Copy Markdown"), 2000);
+}
+$("#hotspot-copy").onclick = copyHotspots;
+async function exportHotspots(markdown) {
+  const s = await hotspotRequest();
+  if (!s?.supported) return;
+  const phase = $("#hotspot-phase").value, label = $("#hotspot-label").value.trim();
+  const body = markdown ? ExpertHotspotReport.markdown(s, phase, label, hotspotLimit()) : ExpertHotspotReport.csv(s, phase, label);
+  const url = URL.createObjectURL(new Blob([body], {type: markdown ? "text/markdown;charset=utf-8" : "text/csv;charset=utf-8"}));
+  const a = document.createElement("a"); a.href = url;
+  a.download = `expert-hotspots-${phase}-${new Date(s.captured_at * 1000).toISOString().replace(/[:.]/g, "-")}.${markdown ? "md" : "csv"}`;
+  document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+$("#hotspot-csv").onclick = () => exportHotspots(false);
+$("#hotspot-md").onclick = () => exportHotspots(true);
+let hotspotTimer = null;
+function scheduleHotspots() {
+  if (hotspotTimer !== null) clearTimeout(hotspotTimer);
+  hotspotTimer = null;
+  if (!active || tab !== "hw" || !$("#expert-hotspots").open) return;
+  void hotspotRequest();
+  hotspotTimer = setTimeout(scheduleHotspots, 2000);
 }
 
 /* ---- logs: a level class per line, a warning count, the footer ticker, a filter ---- */
@@ -806,13 +1007,14 @@ function start() {
   active = true;
   document.addEventListener("keydown", onKey);
   M = BTBar.snapshot();
-  drawPanes(); draw(); connectLogs();
+  route(); connectLogs();
 }
 // hidden: close the stream, stop the frames and the saver; the DOM and the log lines stay as they are
 function stop() {
   active = false;
   document.removeEventListener("keydown", onKey);
   connectLogs.stop();
+  clearTimeout(hotspotTimer);
   cancelAnimationFrame(XA.raf); XA.raf = 0;
   saver(false);
 }
@@ -820,5 +1022,5 @@ function stop() {
 function state(data) { M = data; if (data) draw(); }
 // the key was accepted: the log stream starts over with it
 function unlocked() { connectLogs(); }
-return { start, stop, state, unlocked };
+return { start, stop, state, unlocked, route };
 })();
