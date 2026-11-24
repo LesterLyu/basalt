@@ -65,6 +65,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
         self.history = primary.history
         self.monitor = primary.monitor
         self.request_ctx = primary.request_ctx
+        self.response_tools = primary.response_tools
 
     def _vram_gate(self, cancel):
         """A request waits here while a resize is queued, with keep-alives; False when it was cancelled."""
