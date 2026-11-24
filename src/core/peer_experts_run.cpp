@@ -210,7 +210,7 @@ bool same_kernels(const basalt::kernels::NativeExpertLayout& a, const basalt::ke
 }  // namespace
 
 bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,
-                      std::string& err) {
+                      std::string& err, float* device_rows) {
     if (armed_ && !raise(0, nullptr, nullptr, err)) return false;
     if (queued_ && !idle(err)) return false;   // the last share has read its plan and its scratch slots
     scratch_used_ = 0;
@@ -267,7 +267,8 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
         basalt::kernels::native_expert_grouped(L, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, cap, cap, d_q8_, d_scratch_,
                                                d_out_, s, std::min(cap, std::max<int64_t>(1, grid_groups)));
     }
-    basalt::kernels::scatter_rows_f32(d_out_, rows_map_, dm->out_row, cap, n_embd_, s, dm->count + 1);
+    armed_rows_ = device_rows ? device_rows : rows_map_;
+    basalt::kernels::scatter_rows_f32(d_out_, armed_rows_, dm->out_row, cap, n_embd_, s, dm->count + 1);
     armed_ = queued_ = true;
     armed_tok_ = n_tok;
     armed_k_ = k;
@@ -302,12 +303,12 @@ bool PeerExperts::raise(int64_t layer, const int32_t* ids, const int32_t* kind, 
 bool PeerExperts::open_scratch(int n, uint64_t bytes, std::string& err) {
     On on(device_);
     const uint64_t stride = (bytes + 255) / 256 * 256;
-    const bool ok = ck(cudaMalloc((void**) &scratch_base_, stride * (uint64_t) n), "scratch slots", err) &&
+    const bool ok = ck(allocate_device((void**) &scratch_base_, stride * (uint64_t) n), "scratch slots", err) &&
                     ck(cudaStreamCreateWithFlags(&fetch_, cudaStreamNonBlocking), "fetch stream", err) &&
                     ck(cudaEventCreateWithFlags(&fetch_ev_, cudaEventDisableTiming), "fetch event", err) &&
                     ck(cudaHostAlloc(&h_fplan_, sizeof(Meta), cudaHostAllocPortable | cudaHostAllocMapped), "fetched plan staging", err) &&
                     ck(cudaHostGetDevicePointer(&fplan_map_, h_fplan_, 0), "mapped fetched plan", err) &&
-                    ck(cudaMalloc(&d_fplan_, sizeof(Meta)), "fetched plan", err);
+                    ck(allocate_device(&d_fplan_, sizeof(Meta)), "fetched plan", err);
     if (!ok) return false;   // no slot to fetch into; close() frees what was taken
     scratch_bytes_ = stride;
     scratch_total_bytes_ = stride * (uint64_t) n;
@@ -407,7 +408,7 @@ bool PeerExperts::run_fetched(std::string& err) {
             basalt::kernels::native_expert_grouped(armed_L_, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, fetched_groups_, fetched_rows_,
                                                    d_q8_, d_scratch_, d_out_, s, fetched_groups_);
         }
-        basalt::kernels::scatter_rows_f32(d_out_, rows_map_, dm->out_row, fetched_rows_, n_embd_, s, dm->count + 1);
+        basalt::kernels::scatter_rows_f32(d_out_, armed_rows_, dm->out_row, fetched_rows_, n_embd_, s, dm->count + 1);
     }
     launched_rows_ += fetched_rows_;
     queued_ = true;

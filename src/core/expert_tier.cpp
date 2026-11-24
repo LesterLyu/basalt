@@ -8,6 +8,7 @@
 #include <cstdlib>
 
 #include "basalt/core/device.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/exact_slots.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 
@@ -41,11 +42,15 @@ namespace basalt::core {
 
 void ExpertTier::memory_usage(MemoryUsage& usage) const {
     if (!usage.claim(this)) return;
-    usage.device(main_, "experts", cache_.mapped_bytes() + ext_.mapped_bytes());
-    for (const auto& peer : peers_)
+    usage.device(device_, "experts", cache_.mapped_bytes() + ext_.mapped_bytes());
+    for (const auto& peer : peers_) {
         usage.device(peer->device(), "expert_helper", peer->cache().mapped_bytes());
+        usage.device(peer->device(), "scratch", peer->device_scratch_bytes());
+    }
     for (const auto& share : shares_)
         if (share) share->memory_usage(usage);
+    if (peer_workspace_backup_.capacity()) usage.host["expert_swap_workspace"] += peer_workspace_backup_.capacity();
+    if (parked_main_cache_.capacity()) usage.host["expert_homes"] += parked_main_cache_.capacity();
     for (const auto& alloc : ram_allocations_)
         usage.host["resident_experts"] += alloc.capacity();
     for (const auto& pin : ram_pins_) {
@@ -57,6 +62,7 @@ void ExpertTier::memory_usage(MemoryUsage& usage) const {
 ExpertTier::ExpertTier(ExpertTierSpec spec) : s_(std::move(spec)) {}
 
 ExpertTier::~ExpertTier() {
+    if (peer_decode_rows_) cudaFree(peer_decode_rows_);
     std::string read_err;
     await_reads(read_err);   // the reads write into the RAM tier freed below
     if (file_.data() != nullptr) platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped
@@ -69,6 +75,7 @@ ExpertTier::~ExpertTier() {
     if (copy_stream_) cudaStreamSynchronize(copy_stream_);
     if (out_stream_) cudaStreamSynchronize(out_stream_);
     if (fetch_stream_) cudaStreamSynchronize(fetch_stream_);
+    if (parked_main_cache_.data()) core::unpin_ram(parked_main_cache_.data(), parked_main_pin_);
     for (cudaEvent_t e : events_) cudaEventDestroy(e);
     for (cudaEvent_t e : out_events_) cudaEventDestroy(e);
     if (fetch_ev_) cudaEventDestroy(fetch_ev_);
@@ -304,7 +311,24 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     const int ram_cap = (unified || s_.keep_homes) ? 0
                         : ram_given ? -1
                         : (int) std::min<uint64_t>(cap_places > 0 ? cap_places - 1 : 0, 1u << 20);
-    homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
+    homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap, s_.keep_main_homes);
+    const auto exclude_extra_homes = [&] {
+        const int left = n_expert_ - homes_.main - homes_.peer - (int) ext_per_layer_;
+        homes_.ram = std::min(ram_slots, left);
+        homes_.file = left - homes_.ram;
+    };
+    if (s_.exclusive_main_cache) {
+        if (homes_.main == 0) {
+            err = s_.name + ": no room for main expert homes with --ds-no-expert-ram-mirrors";
+            return false;
+        }
+        // Size both arenas before reading their weights, so the RAM tier skips both sets of homes.
+        per_layer_ = homes_.main;
+        if (!open_base(per_layer_, err) || !plan_ext(err)) return false;
+        avail = available();
+        ram_slots = ram_in();
+        exclude_extra_homes();
+    }
     if (homes_.file > 0) {   // experts stay in the file: the ring of its reads takes RAM before the tier is sized
         if (s_.host.set_ring && !s_.host.set_ring(s_.ring_pieces, err)) return false;
         avail = available();
@@ -351,13 +375,33 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // whenever experts spill to the file.
     if (homes_.file > 0 && any_per_expert && !peers_.empty() && peer_slots > uniform_peer_slots) {
         peer_slots = uniform_peer_slots;
-        homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
+        homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap, s_.keep_main_homes);
+        if (s_.exclusive_main_cache) exclude_extra_homes();
     }
     const bool use_compact_est = any_per_expert && homes_.ram > 0 && homes_.file == 0;
     const uint64_t est_ram_bytes =
         use_compact_est ? ((homes_.main + homes_.peer) > 0 ? cold_ram_bytes(homes_.main + homes_.peer) : compact_ram_total)
                         : (uint64_t) (homes_.ram + 1) * one_each_ram;
     const uint64_t ram_floor = tier_reserve + (homes_.ram > 0 ? core::pin_tracking_bytes(est_ram_bytes) : 0);
+    if (s_.direct_peer_results && peers_.size() == 1 && core::vmm::tcc_mode()) {
+        const int helper = peers_[0]->device();
+        int tcc = 0, access = 0;
+        if (cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, helper) == cudaSuccess && tcc &&
+            cudaDeviceCanAccessPeer(&access, helper, device_) == cudaSuccess && access) {
+            cudaError_t enabled;
+            {
+                OnDevice on(helper);
+                enabled = cudaDeviceEnablePeerAccess(device_, 0);
+                if (enabled != cudaSuccess) cudaGetLastError();
+            }
+            if (enabled == cudaSuccess || enabled == cudaErrorPeerAccessAlreadyEnabled) {
+                if (cudaMalloc((void**) &peer_decode_rows_, (size_t) kMaxK * s_.n_embd * sizeof(float)) == cudaSuccess)
+                    basalt::log::info(s_.area.c_str(), "decode experts: direct peer results");
+                else { peer_decode_rows_ = nullptr; cudaGetLastError(); }
+            }
+        }
+    }
+
     // What the tiers' plans add up to against the free RAM the machine showed: a split's tiers plan one after another
     // against the same RAM, and the load commits the sum, so a sum past the free RAM runs the guard down mid-load
     const uint64_t planned_before = reads.planned_ram_bytes;
@@ -396,7 +440,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             err = s_.name + ": not enough device memory for the expert tier";
         return false;
     }
-    if (!open_base(per_layer_, err)) return false;
+    if (!s_.exclusive_main_cache && !open_base(per_layer_, err)) return false;
     if (any_per_expert && !peers_.empty() && homes_.file == 0) {
         // Refine compact peer homes against each layer's exact base_n(l) rank offset now that open_base() has settled it.
         int cur_peer = homes_.peer;
@@ -434,8 +478,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     res_.assign((size_t) n_layers_ * n_expert_, -1);
     stamp_.assign((size_t) n_layers_ * n_expert_, 0);
     if (s_.victim_half_life > 0) looks_.assign((size_t) n_layers_ * n_expert_, 0);
-    owner_.assign((size_t) base_slots(), -1);
-    busy_.assign((size_t) base_slots(), 0);
+    owner_.assign((size_t) slot_total(), -1);
+    busy_.assign((size_t) slot_total(), 0);
     int lo_prio = 0, hi_prio = 0;
     cudaDeviceGetStreamPriorityRange(&lo_prio, &hi_prio);
     if (cudaEventCreateWithFlags(&fetch_ev_, cudaEventDisableTiming) != cudaSuccess ||
@@ -551,8 +595,9 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             basalt::log::info(s_.area.c_str(), "peer GPU %d: %lld experts (layers %d-%d)", peers_[c]->device(),
                               (long long) nl * homes_.peer, blocks_.lo[c], blocks_.hi[c] - 1);
     }
-    basalt::log::info(s_.area.c_str(), "expert homes of %d per layer: main card %d, second card %d, RAM %d, file %d; main card copies %lld",
-                 n_expert_, homes_.main, homes_.peer, homes_.ram, homes_.file, (long long) (per_layer_ + ext_per_layer_ - homes_.main));
+    basalt::log::info(s_.area.c_str(), "expert homes of %d per layer: main card %d, second card %d, RAM %d, file %d; main card %s %lld",
+                 n_expert_, homes_.main, homes_.peer, homes_.ram, homes_.file,
+                 s_.exclusive_main_cache ? "loanable homes" : "copies", (long long) (per_layer_ + ext_per_layer_ - homes_.main));
     program::warn_spill(spill(), peers_.empty() ? ", or --gpu 0,1 --gpu-mode peer" : "");
     basalt::log::info(s_.area.c_str(), "VRAM expert tier %.2f GiB, %lld of %d experts per layer (%.0f%%); CPU pool %d workers",
                  cache_.gib(), (long long) per_layer_, n_expert_, 100.0 * (double) per_layer_ / n_expert_, pool_->workers());
@@ -617,7 +662,7 @@ model::PeerSpec ExpertTier::peer_spec() const {
     model::PeerSpec s;
     s.deal = model::PeerDeal::Blocks;
     for (int l = 0; l < n_layers_; ++l) s.unit.push_back((s_.layers[(size_t) l].blob_bytes + 255) / 256 * 256);
-    s.block_most = n_expert_;
+    s.block_most = s_.diag_tier_peer >= 0 ? std::min(n_expert_, s_.diag_tier_peer) : n_expert_;
     uint64_t prefill_keep = 0;
     if (s_.peer_prefill_reserve_bytes > 0 && !peers_.empty()) {
         uint64_t min_room = peers_[0]->room();

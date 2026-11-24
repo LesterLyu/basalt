@@ -3,6 +3,7 @@
 #include "basalt/core/expert_tier.hpp"
 
 #include "basalt/core/device.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/exact_slots.hpp"
 #include "basalt/core/route_report.hpp"
@@ -11,11 +12,18 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <chrono>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace basalt::core {
+namespace {
+using Clock = std::chrono::steady_clock;
+double elapsed_ms(Clock::time_point start, Clock::time_point finish) {
+    return std::chrono::duration<double, std::milli>(finish - start).count();
+}
+}
 
 void ExpertTier::recall(int layer, int64_t lo, int64_t n) {
     if (recall_.empty()) recall_.resize((size_t) n_layers_);
@@ -101,11 +109,167 @@ void ExpertTier::restore(bool ranked_too) {
     promoted_ = promoted;
 }
 
-void ExpertTier::shrink() {
-    if (ext_per_layer_ == 0) return;
+bool ExpertTier::borrow_peer_workspace(uint64_t bytes, void*& storage, uint64_t& capacity, std::string& err) {
+    storage = nullptr;
+    capacity = 0;
+    auto* helper = peer();
+    if (!helper || !bytes || bytes > (uint64_t) helper->cache().bytes() || peer_workspace_backup_.data()) {
+        err = s_.name + ": the helper expert arena cannot lend the image workspace";
+        return false;
+    }
     settle();
+    platform::HostMemory hm;
+    if (!platform::host_available_memory(hm) ||
+        ram_padded(bytes) > ram_tier_room(hm.available, platform::ram_reserve(), true) ||
+        !peer_workspace_backup_.allocate(bytes, /*pin=*/false)) {
+        err = s_.name + ": insufficient RAM to back up the helper's expert weights";
+        return false;
+    }
+    OnDevice on(helper->device());
+    auto* base = helper->slot_ptr(0);
+    if (const auto status = cudaMemcpy(peer_workspace_backup_.data(), base, bytes, cudaMemcpyDeviceToHost);
+        status != cudaSuccess) {
+        peer_workspace_backup_.reset();
+        err = cudaGetErrorString(status);
+        return false;
+    }
+    storage = base;
+    capacity = bytes;
+    return true;
+}
+
+bool ExpertTier::return_peer_workspace(std::string& err) {
+    if (!peer_workspace_backup_.data()) return true;
+    auto* helper = peer();
+    OnDevice on(helper->device());
+    if (const auto status = cudaMemcpy(helper->slot_ptr(0), peer_workspace_backup_.data(),
+                                      peer_workspace_backup_.bytes(), cudaMemcpyHostToDevice);
+        status != cudaSuccess) {
+        err = cudaGetErrorString(status);
+        return false;
+    }
+    peer_workspace_backup_.reset();
+    return true;
+}
+
+bool ExpertTier::park_main_cache(std::string& err) {
+    const auto start = Clock::now();
     const int64_t nb = base_slots();
-    for (int l = 0; l < n_layers_; ++l) recall(l, nb + (int64_t) l * ext_per_layer_, ext_per_layer_);
+    std::vector<int32_t> owners(owner_.begin() + nb, owner_.end());
+    uint64_t bytes = 0;
+    for (size_t i = 0; i < owners.size(); ++i)
+        if (owners[i] >= 0) bytes += (blob_bytes_at((int) (i / ext_per_layer_), owners[i]) + 255) & ~uint64_t{255};
+    platform::HostMemory hm;
+    if (!platform::host_available_memory(hm) ||
+        ram_padded(bytes) > ram_tier_room(hm.available, platform::ram_reserve(), true)) {
+        err = "not enough RAM above the reserve to hold the loaned main-GPU experts";
+        return false;
+    }
+    if (const auto status = cudaDeviceSynchronize(); status != cudaSuccess) {
+        err = cudaGetErrorString(status);
+        return false;
+    }
+    const auto allocate_at = Clock::now();
+    if (!parked_main_cache_.allocate(bytes)) {
+        err = "could not allocate RAM for the loaned main-GPU experts";
+        return false;
+    }
+    const auto pin_at = Clock::now();
+    parked_main_pin_ = core::pin_ram(parked_main_cache_, {}, false);
+    std::vector<uint8_t*> blobs(ram_idx_.size(), nullptr);
+    uint64_t offset = 0;
+    cudaError_t status = cudaSuccess;
+    const auto copy_at = Clock::now();
+    for (size_t i = 0; i < owners.size() && status == cudaSuccess; ++i) {
+        const int expert = owners[i], layer = (int) (i / ext_per_layer_);
+        if (expert < 0) continue;
+        const uint64_t size = blob_bytes_at(layer, expert);
+        auto* dst = parked_main_cache_.data() + offset;
+        status = cudaMemcpyAsync(dst, slot_ptr((int32_t) (nb + i)), size, cudaMemcpyDeviceToHost, copy_stream_);
+        blobs[(size_t) layer * n_expert_ + expert] = dst;
+        offset += (size + 255) & ~uint64_t{255};
+    }
+    const auto sync = cudaStreamSynchronize(copy_stream_);
+    const auto copied_at = Clock::now();
+    if (status != cudaSuccess || sync != cudaSuccess) {
+        err = cudaGetErrorString(status != cudaSuccess ? status : sync);
+        core::unpin_ram(parked_main_cache_.data(), parked_main_pin_);
+        parked_main_pin_ = {};
+        parked_main_cache_.reset();
+        return false;
+    }
+    parked_owners_ = std::move(owners);
+    parked_blobs_ = std::move(blobs);
+    basalt::log::info(s_.area.c_str(), "loanable main expert weights copied from VRAM to %.2f GiB temporary RAM: "
+                      "prepare %.1f ms, allocate %.1f ms, register %.1f ms, D2H %.1f ms, total %.1f ms (%.2f GiB CUDA-registered)",
+                      (double) bytes / 1073741824.0, elapsed_ms(start, allocate_at), elapsed_ms(allocate_at, pin_at),
+                      elapsed_ms(pin_at, copy_at), elapsed_ms(copy_at, copied_at), elapsed_ms(start, copied_at),
+                      (double) parked_main_pin_.registered_bytes / 1073741824.0);
+    return true;
+}
+
+bool ExpertTier::return_main_cache(double arena_ms, std::string& err) {
+    const auto start = Clock::now();
+    auto copy_at = start;
+    const auto copy = [&]() {
+        // The arena initialization and any reads of the temporary RAM finish before it can be freed.
+        if (const auto ce = cudaDeviceSynchronize(); ce != cudaSuccess) return ce;
+        for (const auto& peer : peers_) {
+            const OnDevice on(peer->device());
+            if (const auto ce = cudaDeviceSynchronize(); ce != cudaSuccess) return ce;
+        }
+        copy_at = Clock::now();
+        for (size_t i = 0; i < parked_owners_.size(); ++i) {
+            const int expert = parked_owners_[i], layer = (int) (i / ext_per_layer_);
+            if (expert < 0) continue;
+            const auto ce = cudaMemcpyAsync(ext_.device_slot((int32_t) i), parked_blob(layer, expert),
+                                            blob_bytes_at(layer, expert), cudaMemcpyHostToDevice, copy_stream_);
+            if (ce != cudaSuccess) return ce;
+        }
+        return cudaSuccess;
+    };
+    const auto status = copy();
+    const auto sync = cudaStreamSynchronize(copy_stream_);
+    const auto copied_at = Clock::now();
+    if (status != cudaSuccess || sync != cudaSuccess) {
+        err = cudaGetErrorString(status != cudaSuccess ? status : sync);
+        return false;
+    }
+    const int64_t nb = base_slots();
+    for (size_t i = 0; i < parked_owners_.size(); ++i) {
+        const int expert = parked_owners_[i], layer = (int) (i / ext_per_layer_);
+        if (expert < 0) continue;
+        const int32_t slot = (int32_t) (nb + i);
+        owner_[(size_t) slot] = expert;
+        res_[(size_t) layer * n_expert_ + expert] = slot;
+    }
+    const auto unpin_at = Clock::now();
+    core::unpin_ram(parked_main_cache_.data(), parked_main_pin_);
+    parked_main_pin_ = {};
+    parked_main_cache_.reset();
+    parked_owners_.clear();
+    parked_blobs_.clear();
+    const auto finish = Clock::now();
+    basalt::log::info(s_.area.c_str(), "loanable main expert weights returned to VRAM, temporary RAM released: "
+                      "arena %.1f ms, prepare %.1f ms, H2D %.1f ms, release %.1f ms, total %.1f ms",
+                      arena_ms, elapsed_ms(start, copy_at), elapsed_ms(copy_at, copied_at), elapsed_ms(unpin_at, finish),
+                      arena_ms + elapsed_ms(start, finish));
+    return true;
+}
+
+bool ExpertTier::shrink() {
+    if (ext_per_layer_ == 0) return true;
+    settle();
+    if (s_.exclusive_main_cache) {
+        std::string err;
+        if (!park_main_cache(err)) {
+            basalt::log::warn(s_.area.c_str(), "VRAM expert tier could not lend its extra slots: %s", err.c_str());
+            return false;
+        }
+    }
+    const int64_t nb = base_slots();
+    if (!s_.exclusive_main_cache)
+        for (int l = 0; l < n_layers_; ++l) recall(l, nb + (int64_t) l * ext_per_layer_, ext_per_layer_);
     for (int64_t s = nb; s < (int64_t) owner_.size(); ++s) {
         const int32_t o = owner_[(size_t) s];
         if (o >= 0) res_[(size_t) ((s - nb) / ext_per_layer_) * n_expert_ + o] = -1;
@@ -115,10 +279,11 @@ void ExpertTier::shrink() {
     ext_.close();
     ext_cap_.clear();
     ext_per_layer_ = 0;
+    return true;
 }
 
 void ExpertTier::lend_all() {
-    shrink();
+    if (!shrink()) return;
     if (lent_per_layer_ > 0 || !cache_.valid() || homes_.main > 0) return;
     settle();
     for (int l = 0; l < n_layers_; ++l) recall(l, base_lo_[(size_t) l], live_n(l));
@@ -197,7 +362,9 @@ bool ExpertTier::open_base(int64_t per_layer, std::string& err) {
         }
         if (any_tiered) base_cap_ = std::move(caps);
     }
-    const bool seg = s_.lend_segment > 0 && homes_.main == 0 && nb > 0 && core::vmm::supported();
+    const bool slabs = core::vmm::tcc_mode() && !core::vmm::supported() && homes_.main == 0 && nb > 0;
+    const bool seg = (s_.lend_segment > 0 && homes_.main == 0 && nb > 0 && core::vmm::supported()) || slabs;
+    cache_.set_malloc_slabs(slabs);
     if (seg) {
         std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
             const int la = layer_of[(size_t) a], lb = layer_of[(size_t) b];
@@ -211,7 +378,7 @@ bool ExpertTier::open_base(int64_t per_layer, std::string& err) {
     slot_bytes.reserve((size_t) nb);
     for (int32_t s : order)
         slot_bytes.push_back((int64_t) (any_tiered ? base_cap_[(size_t) s] : s_.layers[(size_t) layer_of[(size_t) s]].blob_bytes));
-    cache_.set_segment_bytes(seg ? (int64_t) s_.lend_segment : 0);
+    cache_.set_segment_bytes(seg ? (int64_t) (s_.lend_segment ? s_.lend_segment : (256ull << 20)) : 0);
     if (!cache_.open_sized(slot_bytes, n_layers_, n_expert_, err)) {
         phys_.clear();
         base_cap_.clear();
@@ -395,13 +562,17 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
 }
 
 bool ExpertTier::lend(uint64_t bytes) {
-    if (!partial_lend() || lent_per_layer_ > 0 || !cache_.valid()) return false;
+    if ((!partial_lend() && !s_.keep_main_homes) || lent_per_layer_ > 0 || !cache_.valid()) return false;
     uint64_t free_b = 0, total_b = 0;
     std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) return false;
     if (free_b >= bytes + free_floor_) return true;
     const uint64_t miss = bytes + free_floor_ - free_b;
     const uint64_t beside = ext_per_layer_ ? (uint64_t) ext_.bytes() : 0;
+    if (!partial_lend()) {
+        if (miss > beside) return false;
+        return shrink();
+    }
     const int64_t mapped = cache_.mapped_bytes();
     int64_t keep_b = mapped;
     if (miss > beside) {   // whole segments of the arena's tail
@@ -507,9 +678,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent) {
     return true;
 }
 
-// The start's one plan of the slots beside the base arena: read once, after everything else the start allocates, then
-// held for good (a prompt's shrink and grow open the same size again). An exact --expert-cache the card cannot hold
-// stops the start.
+// The slots beside the base arena keep their startup size across prompt loans.
 bool ExpertTier::plan_ext(std::string& err) {
     uint64_t free_b = 0, total_b = 0;
     std::string why;
@@ -517,7 +686,7 @@ bool ExpertTier::plan_ext(std::string& err) {
         err = s_.name + ": cannot query the free device memory: " + why;
         return false;
     }
-    const bool no_ext_source = homes_.main > 0 && cover_ == 0 && exact_per_layer_ <= 0;
+    const bool no_ext_source = !s_.exclusive_main_cache && homes_.main > 0 && cover_ == 0 && exact_per_layer_ <= 0;
     if (per_layer_ >= n_expert_ || !cache_.valid() || no_ext_source) {
         ext_n_ = 0;
     } else {
@@ -528,18 +697,27 @@ bool ExpertTier::plan_ext(std::string& err) {
             ? std::max(uniform_ext, fit_tiered_ext_slots(free_b + floor_credit_, reserve_ + modules_, free_floor_, max_ext))
             : uniform_ext;
     }
+    if (s_.exclusive_main_cache) ext_n_ = std::min<int64_t>(ext_n_, std::max(0, n_expert_ - homes_.peer - homes_.main));
     if (!core::policy::holds_exact(exact_per_layer_, per_layer_, ext_n_)) {
         err = core::exact_slots_refusal(s_.expert_cache, per_layer_ + ext_n_, " per layer", free_b,
                                         s_.vram_reserve_mib);
         return false;
     }
+    if (s_.exclusive_main_cache) return ext_n_ == 0 || open_ext(ext_n_, err);
     grow();
     return true;
 }
 
 // An explicit new --vram-reserve-mib: the one place the size is planned again after the start.
 bool ExpertTier::replan(int64_t mib, std::string& err) {
+    const uint64_t previous_floor = free_floor_;
     set_free_floor(mib);
+    if (s_.exclusive_main_cache) {
+        if (lend(0)) { grow(); return true; }
+        free_floor_ = previous_floor;
+        err = s_.name + ": cannot leave the requested reserve with the exclusive expert homes";
+        return false;
+    }
     lend_all();
     uint64_t free_b = 0, total_b = 0;
     std::string why;
@@ -573,9 +751,36 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
     return true;
 }
 
+bool ExpertTier::open_ext(int64_t n, std::string& err) {
+    std::vector<int64_t> slot_bytes;
+    for (int l = 0; l < n_layers_; ++l)
+        for (int64_t s = 0; s < n; ++s) slot_bytes.push_back((int64_t) s_.layers[(size_t) l].blob_bytes);
+    if (!ext_.open_sized(slot_bytes, n_layers_, n_expert_, err)) return false;
+    ext_per_layer_ = n;
+    return true;
+}
+
 void ExpertTier::grow() {
     if (ext_per_layer_ > 0 || ext_n_ < 1 || per_layer_ >= n_expert_ || !cache_.valid()) return;
     const int64_t n = ext_n_;
+    if (s_.exclusive_main_cache) {
+        if (parked_owners_.empty()) return;
+        uint64_t free_b = 0, total_b = 0;
+        std::string err;
+        if (!core::device_memory(-1, free_b, total_b, err) || free_b < (uint64_t) n * one_each_ + reserve_ + free_floor_) return;
+        const auto open_at = Clock::now();
+        if (!open_ext(n, err)) return;
+        owner_.resize((size_t) slot_total(), -1);
+        busy_.resize((size_t) slot_total(), 0);
+        if (!return_main_cache(elapsed_ms(open_at, Clock::now()), err)) {
+            ext_.close();
+            ext_per_layer_ = 0;
+            owner_.resize((size_t) base_slots());
+            busy_.resize((size_t) base_slots());
+            basalt::log::warn(s_.area.c_str(), "loanable main expert weights stayed in RAM: %s", err.c_str());
+        }
+        return;
+    }
     std::vector<int64_t> slot_bytes;
     std::vector<uint64_t> caps;
     bool any_tiered = false;
@@ -619,13 +824,13 @@ void ExpertTier::grow() {
 
 bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err) {
     if (!await_reads(err)) return false;
-    const ExpertTierSpec::Layer& el = s_.layers[(size_t) layer];
     const size_t base = (size_t) layer * n_expert_;
     blobs_.clear();
     for (int i = 0; i < k; ++i) {
         reading[i] = false;
         const int e = ids[i];
-        if (e < 0 || e >= n_expert_ || res_[base + e] >= 0 || pinned(layer, e) || (!peers_.empty() && peer_for(layer)->slot_ptr(layer, e))) {
+        if (e < 0 || e >= n_expert_ || res_[base + e] >= 0 || pinned(layer, e) || parked_blob(layer, e) ||
+            (!peers_.empty() && peer_for(layer)->slot_ptr(layer, e))) {
             for (int j = 0; j < i; ++j) reading[i] = reading[i] || (reading[j] && ids[j] == e);
             continue;
         }
@@ -634,7 +839,7 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         ram_idx_[base + e] = ram_idx_[base + v];
         ram_idx_[base + v] = -1;
         blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e),
-                          ram_[(size_t) layer] + (size_t) ram_idx_[base + e] * el.blob_bytes});
+                          ram_ptr(layer, e)});
         reading[i] = true;
     }
     if (blobs_.empty()) return true;

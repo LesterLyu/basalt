@@ -83,12 +83,13 @@ public:
     /// open_plain: a share queued on the card before its plan is known, so it starts when the plan does, not a launch
     /// later.  `arm` queues a wait for a word in mapped memory and behind it the quantize of the pinned activations `x`
     /// [n_tok][n_embd] with the plan's copy to the card, the grouped kernels (`L`) over at most n_tok * k entries,
-    /// `grid_groups` of them side by side, and the scatter of the rows into open_plain's rows, each reading the plan's
+    /// `grid_groups` of them side by side, and the scatter into open_plain's rows (or peer-accessible `device_rows`),
+    /// each reading the plan's
     /// counts on the card.  `raise` writes the plan, entry t * k + j computing ids[t * k + j] of `layer` over row t
     /// where kind says so (kind null: nothing to do), then the word.  An armed share is raised before the card is
     /// waited for (finish, close).
     bool arm(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,
-             std::string& err);
+             std::string& err, float* device_rows = nullptr);
     bool raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err);
     /// open_plain: `n` scratch slots of `bytes` each, for experts the card computes for one share without holding them.
     bool open_scratch(int n, uint64_t bytes, std::string& err);
@@ -111,6 +112,7 @@ public:
     /// Queues the entries the last `raise` planned in scratch slots behind their copies and the share: the grouped kernels
     /// over the share's activations, the scatter into open_plain's rows.  `finish` waits for them too.
     bool run_fetched(std::string& err);
+    bool read_slot(const uint8_t* blob, uint8_t* dst, uint64_t bytes, std::string& err);
     /// A slot's bytes for an expert of `layer`.
     static uint64_t slot_bytes(int64_t layer);
     void close();
@@ -126,6 +128,7 @@ public:
     int device() const { return device_; }
     bool direct_access() const { return p2p_; }
     uint64_t available_bytes() const { return available_bytes_; }
+    uint64_t device_scratch_bytes() const { return device_scratch_bytes_; }
 
     /// Whether the peer holds (layer, expert) right now.
     bool has(int64_t layer, int64_t expert) const { return res_[(size_t) (layer * n_expert_ + expert)] >= 0; }
@@ -274,6 +277,7 @@ private:
     int64_t n_embd_ = 0;                              ///< activation width of the launched shares
     int64_t n_ff_ = 0;                                ///< expert intermediate width of the launched shares
     float* rows_map_ = nullptr;                       ///< open_plain's rows as this card addresses them
+    float* armed_rows_ = nullptr;                     ///< destination for both resident and fetched rows of the armed share
     void* meta_map_ = nullptr;                        ///< open_plain: the plan staging as this card addresses it
     const float* x_host_ = nullptr;                   ///< open_plain: the last activations armed, and as this card
     const float* x_map_ = nullptr;                    ///< addresses them
@@ -321,6 +325,12 @@ private:
     /// The plan of a share in h_meta_ (and row_of_): its groups and entries, or false when an entry is not resident.
     bool plan(int64_t layer, const int32_t* ids, int64_t n_tok, int64_t k, const int32_t* kind, int& groups, int& rows,
               std::string& err);
+    uint64_t device_scratch_bytes_ = 0;
+    cudaError_t allocate_device(void** out, size_t bytes) {
+        const cudaError_t status = cudaMalloc(out, bytes);
+        if (status == cudaSuccess) device_scratch_bytes_ += bytes;
+        return status;
+    }
 };
 
 }  // namespace basalt::core

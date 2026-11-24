@@ -25,6 +25,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     ram_idx_.assign((size_t) n_layers_ * n_expert_, -1);
     spare_.assign((size_t) n_layers_, -1);
     last_miss_.assign((size_t) n_layers_ * n_expert_, 0);
+    if (s_.main_promote_misses > 0) prev_miss_.assign(last_miss_.size(), 0);
     std::vector<int32_t> device_home;   // [layer * n_expert + e] the slot of a home on either card, or -1
     if (homes_.main > 0 || homes_.peer > 0) device_home.assign((size_t) n_layers_ * n_expert_, -1);
     if (!peers_.empty()) {   // peer_owner_ keeps the global slot l * homes_.peer + n; each card numbers its own from 0
@@ -52,12 +53,21 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                                   peers_[c]->device(), se.c_str());
         }
     }
+    const int first_extra = homes_.main + homes_.peer;
+    const int first_ram = first_extra + (s_.exclusive_main_cache ? (int) ext_per_layer_ : 0);
     for (int l = 0; l < n_layers_; ++l) {
         std::vector<int> held;
         int n_main = 0, n_peer = 0;
         for (int r = 0; r < n_expert_; ++r) {
             const int e = ranked(l, r);
             const size_t idx = (size_t) l * n_expert_ + e;
+            if (r >= first_extra && r < first_ram) {
+                const int32_t slot = (int32_t) (base_slots() + (int64_t) l * ext_per_layer_ + r - first_extra);
+                res_[idx] = slot;
+                owner_[(size_t) slot] = e;
+                device_home[idx] = slot;
+                continue;
+            }
             switch (core::policy::place_of_rank(homes_, homes_.main > 0 ? 0 : (int) base_n(l), r)) {
                 case core::policy::Place::Main: {
                     const int32_t slot = (int32_t) (base_lo_[(size_t) l] + n_main++);
@@ -74,8 +84,10 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                     device_home[idx] = local;   // the load sink finds the card from the layer
                     break;
                 }
-                case core::policy::Place::Ram: held.push_back(e); break;
-                case core::policy::Place::File: break;
+                case core::policy::Place::Ram:
+                case core::policy::Place::File:
+                    if (r < first_ram + homes_.ram) held.push_back(e);
+                    break;
             }
         }
         std::sort(held.begin(), held.end());
@@ -167,7 +179,7 @@ bool ExpertTier::attach(std::string& err) {
     if (!land_ram(err)) return false;
     if (homes_.main == 0) seed_copies(0, /*base_shares=*/true);
     promoted_ = 0;
-    if (!plan_ext(err) || !open_route(err)) return false;   // after the RAM tier is pinned: its registration takes VRAM too
+    if ((!s_.exclusive_main_cache && !plan_ext(err)) || !open_route(err)) return false;   // after the RAM tier is pinned: its registration takes VRAM too
     open_fetch_scratch();
     return true;
 }

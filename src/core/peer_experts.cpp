@@ -3,6 +3,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/core/window_clock.hpp"
 
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -89,6 +90,7 @@ void PeerExperts::close() {
     fetched_groups_ = fetched_rows_ = 0;
     marks_.clear();
     marks_made_ = 0;
+    device_scratch_bytes_ = 0;
     d_x_ = d_out_ = h_x_ = h_out_ = nullptr;
     d_meta_ = h_meta_ = d_scratch_ = nullptr;
     d_scratch_bytes_ = 0;
@@ -97,6 +99,7 @@ void PeerExperts::close() {
     refill_ev_ = evict_ev_ = nullptr;
     fsrc_ = nullptr;
     rows_map_ = nullptr;
+    armed_rows_ = nullptr;
     meta_map_ = nullptr;
     x_host_ = nullptr;
     x_map_ = nullptr;
@@ -231,11 +234,11 @@ bool PeerExperts::prepare(int device, ExpertSource& src, int64_t n_layers, int64
         ck(cudaHostAlloc((void**) &h_x_, (size_t) g_cap * n_embd * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "input staging", err) &&
         ck(cudaHostAlloc((void**) &h_out_, (size_t) g_cap * n_embd * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "result staging", err) &&
         ck(cudaHostAlloc(&h_meta_, sizeof(Meta), cudaHostAllocPortable | cudaHostAllocMapped), "plan staging", err) &&
-        ck(cudaMalloc((void**) &d_x_, (size_t) g_cap * n_embd * sizeof(float)), "input", err) &&
-        ck(cudaMalloc((void**) &d_out_, (size_t) g_cap * n_embd * sizeof(float)), "result", err) &&
-        ck(cudaMalloc(&d_meta_, sizeof(Meta)), "plan", err) &&
-        ck(cudaMalloc((void**) &d_q8_, (size_t) g_cap * act_row_bytes(n_embd)), "activations", err) &&
-        ck(cudaMalloc(&d_scratch_, scratch), "scratch", err);
+        ck(allocate_device((void**) &d_x_, (size_t) g_cap * n_embd * sizeof(float)), "input", err) &&
+        ck(allocate_device((void**) &d_out_, (size_t) g_cap * n_embd * sizeof(float)), "result", err) &&
+        ck(allocate_device(&d_meta_, sizeof(Meta)), "plan", err) &&
+        ck(allocate_device((void**) &d_q8_, (size_t) g_cap * act_row_bytes(n_embd)), "activations", err) &&
+        ck(allocate_device(&d_scratch_, scratch), "scratch", err);
     if (!alloc_ok) { close(); return false; }
     size_t free_b = 0, total_b = 0;
     if (!ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo", err)) { close(); return false; }
@@ -279,11 +282,11 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
         ck(cudaHostGetDevicePointer(&meta_map_, h_meta_, 0), "mapped plan", err) &&
         ck(cudaHostAlloc((void**) &go_, 64, cudaHostAllocPortable | cudaHostAllocMapped), "plan word", err) &&
         ck(cudaHostGetDevicePointer((void**) &go_map_, go_, 0), "mapped plan word", err) &&
-        ck(cudaMalloc(&d_meta_, sizeof(Meta)), "plan", err) &&
-        ck(cudaMalloc((void**) &d_x_, row_bytes * g_cap), "input", err) &&
-        ck(cudaMalloc((void**) &d_out_, row_bytes * g_cap), "rows", err) &&
-        ck(cudaMalloc((void**) &d_q8_, (size_t) g_cap * act_row_bytes(n_embd)), "activation rows", err) &&
-        ck(cudaMalloc(&d_scratch_, scratch), "scratch", err);
+        ck(allocate_device(&d_meta_, sizeof(Meta)), "plan", err) &&
+        ck(allocate_device((void**) &d_x_, row_bytes * g_cap), "input", err) &&
+        ck(allocate_device((void**) &d_out_, row_bytes * g_cap), "rows", err) &&
+        ck(allocate_device((void**) &d_q8_, (size_t) g_cap * act_row_bytes(n_embd)), "activation rows", err) &&
+        ck(allocate_device(&d_scratch_, scratch), "scratch", err);
     if (!ok) {
         close();
         return false;
@@ -341,8 +344,31 @@ uint64_t PeerExperts::room() const {
 
 bool PeerExperts::open_slots(const std::vector<int64_t>& slot_bytes, std::string& err) {
     On on(device_);
+#ifdef _WIN32
+    if (vmm::tcc_mode() && vmm::can_map_device_memory()) {
+        // Vision borrows a span across slots, so use one address range with smaller physical backings.
+        constexpr int64_t kSegment = 256ll << 20;
+        cache_.set_segment_bytes(kSegment);
+        std::string segmented_error;
+        if (cache_.open_sized(slot_bytes, n_layers_, n_expert_, segmented_error)) {
+            if (!ck(cudaDeviceSynchronize(), "slots", err)) return false;
+            basalt::log::info("basalt peer", "expert cache on GPU %d: segmented VMM (%.0f MiB segments, %.2f GiB backed)",
+                              device_, cache_.segment_bytes() / 1048576., cache_.mapped_bytes() / 1073741824.);
+            return true;
+        }
+        cache_.set_segment_bytes(0);
+        (void) cudaGetLastError();
+        basalt::log::warn("basalt peer", "segmented expert cache unavailable on GPU %d: %s",
+                          device_, segmented_error.c_str());
+    }
+#endif
     if (!cache_.open_sized(slot_bytes, n_layers_, n_expert_, err)) return false;
     return ck(cudaDeviceSynchronize(), "slots", err);
+}
+
+bool PeerExperts::read_slot(const uint8_t* blob, uint8_t* dst, uint64_t bytes, std::string& err) {
+    On on(device_);
+    return ck(cudaMemcpyAsync(dst, blob, bytes, cudaMemcpyDeviceToHost, refill_), "reading peer expert", err);
 }
 
 void PeerExperts::exchange_slot(int32_t slot, uint8_t* out, const uint8_t* in, uint64_t bytes) {

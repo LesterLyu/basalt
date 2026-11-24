@@ -69,6 +69,7 @@ struct ExpertTierSpec {
     /// block of layers, dealt by model::PeerHooks.
     model::GpuCards gpus;
     int diag_tier_ram = -1, diag_tier_vram = -1;   ///< fixed experts per layer (-1: sized from free memory)
+    int diag_tier_peer = -1;
     bool diag_tier_frozen = false;
     int vram_reserve_mib = 0, peer_reserve_mib = 600;
     /// The bytes of a KV floor (--kv-pool full|N) held on the main card before the tier is sized, and of one conversation of
@@ -99,7 +100,11 @@ struct ExpertTierSpec {
     /// CPU uses that earn a slot (policy::count_use) for every placement; 0: the repeat-miss rule with RAM holding all
     /// experts and kPromoteUses with the file's, the way the first model ran them.
     int admit_uses = 0;
+    int main_promote_misses = 0;
     bool gpu_single_miss = false;
+    bool keep_main_homes = false;   ///< place main GPU homes once, even when the full complement fits in RAM
+    bool exclusive_main_cache = false; ///< the extra main GPU slots also own their weights
+    bool direct_peer_results = false;
     /// Copies (bus fetches and promotions) a window may claim per row; 0: 128 a window whatever its rows, the way the first
     /// model ran them. A window's rows route to mostly different experts, so a per-row budget keeps their admissions.
     int claims_per_row = 0;
@@ -178,6 +183,7 @@ public:
         const uint8_t* host[kMaxK] = {};   ///< host blob of the others (and of those the second card fetched)
         int experts[kMaxK] = {};
         bool again[kMaxK] = {};            ///< a miss that repeats one from the last kPromoteWindow tokens
+        bool main_admit[kMaxK] = {};
         bool fetched[kMaxK] = {};          ///< `dev` or `peer` is being copied in by `fetch`
         bool reading[kMaxK] = {};          ///<  is a RAM place a file read is filling (await_reads)
         bool dropped[kMaxK] = {};          ///< id -1: --route-tail-skip dropped the entry; nothing computes it
@@ -229,7 +235,9 @@ public:
     /// Gives the VRAM slots that the prompt path's workspaces occupy back to the driver (call before they are
     /// allocated); `grow` opens the planned slots beside the base arena again once they are free, with the experts a
     /// shrink or lend took off the card (most recently used first) and then the profile's ranked ones.
-    void shrink();
+    bool shrink();
+    bool borrow_peer_workspace(uint64_t bytes, void*& storage, uint64_t& capacity, std::string& err);
+    bool return_peer_workspace(std::string& err);
     void grow();
     /// A long prompt streams every expert to the main card and needs the card for its chunks: the slots that are
     /// copies go back whole, and reclaim() opens the same number again (an error if the card cannot hold them any
@@ -237,12 +245,16 @@ public:
     /// copied before it returns. Homes stay.
     void lend_all();
     bool reclaim(std::string& err, bool restore = false);
-    /// Whether lend() can give up part of the base arena (ExpertTierSpec::lend_segment, copies, a segmented arena).
+    /// The bytes of all copies. An indivisible base arena can only be released by lend_all().
+    uint64_t loanable_bytes() const {
+        return ext_.mapped_bytes() + (homes_.main == 0 ? cache_.mapped_bytes() : 0);
+    }
+    bool malloc_slab_backed() const { return cache_.malloc_slab_backed(); }
     bool partial_lend() const { return !live_.empty(); }
     /// Leaves `bytes` device bytes free above the floor by giving up the fewest slots: the ones beside the base arena,
     /// then each layer's last base slots in proportion to its share (the arena's tail holds every layer's last ones).
-    /// First the most recently used experts of each layer move into the slots it keeps. False, with nothing given up,
-    /// when all of them would not free that much (or without partial_lend). reclaim() maps them again (refilled with restore).
+    /// For a segmented base arena the most recently used experts move into the slots it keeps. False if the available
+    /// copies cannot cover the deficit. reclaim() maps base slots again and grow() restores the slots beside them.
     bool lend(uint64_t bytes);
     /// An explicit new --vram-reserve-mib (`mib` < 0: the start's): the one time the size is planned again after the
     /// start. The slots that fit above the new reserve are opened; the response reports them.
@@ -327,6 +339,7 @@ public:
     /// neither has it (it is on a card).
     const uint8_t* host_blob(int layer, int e) const;
     /// The first second card (null without any): for "is there a second card" questions; per-layer work takes peer_for.
+    float* peer_decode_rows() const { return peer_decode_rows_; }
     core::PeerExperts* peer() const { return peers_.empty() ? nullptr : peers_[0].get(); }
     /// The second card that holds `layer`'s second-card homes (each card owns a block of layers), or null.
     core::PeerExperts* peer_for(int layer) const {
@@ -407,6 +420,9 @@ public:
 
 private:
     bool plan_ext(std::string& err);
+    bool open_ext(int64_t per_layer, std::string& err);
+    bool park_main_cache(std::string& err);
+    bool return_main_cache(double arena_ms, std::string& err);
     bool reopen_base(int64_t n, std::string& err);
     /// A slot's copy on its way. `out` >= 0: the home it replaces is on its way to RAM place `place`.
     struct Pending {
@@ -479,6 +495,9 @@ private:
     /// `start` null: one entry per expert, token 0, output row i; else entries [start[i], start[i + 1)).
     void cpu_start_grouped(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row,
                            float* rows, bool reading);
+    const uint8_t* parked_blob(int layer, int e) const {
+        return parked_blobs_.empty() ? nullptr : parked_blobs_[(size_t) layer * n_expert_ + e];
+    }
     /// Gives the file experts of `ids` the RAM places of the layer's least recently used pinned experts outside `ids`
     /// and starts reading them there; `reading[i]` marks those of `ids`.
     bool read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err);
@@ -602,6 +621,12 @@ private:
     uint64_t floor_credit_ = 0;   // the held KV floor's bytes plan_ext counts free (ExpertTierSpec::kv_floor_bytes)
     int64_t cap_per_layer_ = -1;            ///< --expert-cache or the diagnostic's slots per layer, -1 when neither
 
+    float* peer_decode_rows_ = nullptr;
+    RamAllocation peer_workspace_backup_;
+    RamAllocation parked_main_cache_;
+    RamPin parked_main_pin_;
+    std::vector<int32_t> parked_owners_;   ///< exact extra-slot owners to restore after the loan
+    std::vector<uint8_t*> parked_blobs_;   ///< addresses of the loaned weights by layer and expert
     std::vector<core::RamAllocation> ram_allocations_;
     std::vector<core::RamPin> ram_pins_;    ///< [layer] what each span's pin got
     std::vector<uint8_t*> ram_;             ///< [layer] cover_ + 1 pinned expert slots (or exact compact bytes when ram_compact_[layer])
@@ -613,6 +638,7 @@ private:
     int cover_ = 0;                         ///< experts per layer in the RAM tier
     std::vector<int32_t> ram_idx_;          ///< [layer * n_expert + e] pinned slot or -1
     std::vector<int32_t> spare_;            ///< [layer] pinned slot free for a home leaving the main card, or -1
+    std::vector<uint64_t> prev_miss_;
     std::vector<uint64_t> last_miss_;       ///< [layer * n_expert + e] token + 1 of the last miss
     uint64_t token_ = 0;
     platform::MappedFile file_;             ///< the experts section

@@ -20,6 +20,7 @@ namespace basalt::core {
 const uint8_t* ExpertTier::blob_of(int layer, int e) const {
     const int32_t r = ram_idx_[(size_t) layer * n_expert_ + e];
     if (r >= 0) return ram_ptr(layer, e);
+    if (const auto* parked = parked_blob(layer, e)) return parked;
     return file_.data() ? file_.data() + blob_off_at(layer, e) : nullptr;
 }
 
@@ -131,6 +132,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         const int e = ids[i];
         lk.experts[i] = e;
         lk.again[i] = false;
+        lk.main_admit[i] = false;
         lk.fetched[i] = false;
         lk.dropped[i] = e == -1 && route_tail_skip_ > 0;
         if (lk.dropped[i]) {
@@ -164,7 +166,12 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
             }
             lk.again[i] = s_.admit_uses > 0 ? core::policy::count_use(uses_[idx], s_.admit_uses)
                                             : core::policy::repeat_miss(last_miss_[idx], token_, core::policy::kPromoteWindow);
-            ++(pinned(layer, e) && !lk.reading[i] ? ram_hits_ : file_hits_);
+            ++((pinned(layer, e) || parked_blob(layer, e)) && !lk.reading[i] ? ram_hits_ : file_hits_);
+            if (!prev_miss_.empty()) {
+                lk.main_admit[i] = lk.again[i] && (s_.main_promote_misses == 2 ||
+                    core::policy::repeat_miss(prev_miss_[idx], token_, 64));
+                prev_miss_[idx] = last_miss_[idx];
+            }
             last_miss_[idx] = token_ + 1;
             ++cpu_;
         }
@@ -217,7 +224,7 @@ ExpertTier::Source ExpertTier::locate(int layer, int e) const {
         return r;
     }
     if (!peers_.empty()) r.peer = peer_for(layer)->slot_ptr(layer, e);
-    if (!r.peer && pinned(layer, e)) r.pinned = blob_of(layer, e);
+    if (!r.peer && (pinned(layer, e) || parked_blob(layer, e))) r.pinned = blob_of(layer, e);
     return r;
 }
 
@@ -436,9 +443,11 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
             }
         }
     };
-    if (homes_.main == 0 || (homes_too && spare_[(size_t) layer] >= 0))
+    const bool can_swap_home = homes_too && spare_[(size_t) layer] >= 0;
+    if (homes_.main == 0 || can_swap_home)
         scan(base_lo_[(size_t) layer], live_n(layer));
-    if (ext_per_layer_) scan(base_slots() + (int64_t) layer * ext_per_layer_, ext_per_layer_);
+    if (ext_per_layer_ && (!s_.exclusive_main_cache || can_swap_home))
+        scan(base_slots() + (int64_t) layer * ext_per_layer_, ext_per_layer_);
     if (slot < 0 && !looks_.empty()) best = tick_;
     return slot;
 }
@@ -484,7 +493,7 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     const uint64_t bytes = blob_bytes_at(layer, e);
     const int32_t slot = oldest_slot(layer, homes_too, best, bytes);
     if (slot < 0 || best == tick_) return -1;   // every fitting slot is in use by this very lookup
-    const bool home = homes_.main > 0 && slot < base_slots();
+    const bool home = homes_.main > 0 && (slot < base_slots() || s_.exclusive_main_cache);
     if (home && spare_[(size_t) layer] < 0) return -1;   // compact RAM has no swap spare; homes stay pinned
     const int32_t o = owner_[(size_t) slot];
     if (o >= 0) res_[(size_t) layer * n_expert_ + o] = -1;
@@ -492,6 +501,7 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     busy_[(size_t) slot] = 1;
     stamp_[(size_t) layer * n_expert_ + e] = tick_;
     const uint64_t slot_stride = s_.layers[(size_t) layer].blob_bytes;
+    if (home && s_.exclusive_main_cache && (o < 0 || !pinned(layer, e))) return -1;
     const uint64_t home_bytes = o >= 0 ? blob_bytes_at(layer, o) : slot_stride;
     uint8_t* dst = const_cast<uint8_t*>(slot_ptr(slot));
     int32_t place = -1;
@@ -822,7 +832,8 @@ void ExpertTier::promote(int layer, const Lookup& lk) {
                 if ((int) looks_[(size_t) layer * n_expert_ + lk.experts[i]] < lv + s_.admit_margin) continue;
             }
         }
-        if (!move_to_peer(layer, lk.experts[i], lk.host[i]))
+        if (!move_to_peer(layer, lk.experts[i], lk.host[i]) &&
+            (prev_miss_.empty() || lk.main_admit[i]))
             claim(layer, lk.experts[i], lk.host[i], copy_stream_, /*homes_too=*/true, /*whole=*/false, /*later=*/true);
     }
 }
