@@ -50,7 +50,7 @@
 
 namespace basalt::models::deepseek41 {
 namespace {
-constexpr int kLendTierTokens = 4096;   // a prompt this long reads without the VRAM tier, in larger chunks
+constexpr int kLendTierTokens = 4096;   // long prompts may give up the copy-only expert arena
 constexpr int kStepTailTokens = 48;     // a short prompt/tail below this runs decode windows beside the tier instead of lending it
 constexpr int kStqStepTailTokens = 128; // STQ/EXL3 packs use a wider decode-window tail threshold to avoid lending the VRAM tier
 constexpr int kStepFallbackTokens = 256; // use decode windows for short prompts when no prefill workspace fits
@@ -627,6 +627,9 @@ public:
             {
                 if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
                 open_prompt_path(plan_tokens);
+                if (plan_tokens >= kLendTierTokens && !m_.tiers().keep_main_expert_homes) {
+                    lend_tiers();
+                }
                 // the caches take their memory before the prompt workspaces do
                 if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
                 if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
