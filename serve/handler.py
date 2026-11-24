@@ -1269,7 +1269,6 @@ def make_handler(target: Service | Router):
 
         def _responses_prepare(self, req):
             responses_api.check_request(req)
-            messages = responses_api.input_messages(req)
             items = req.get("input")
             if (not getattr(self.svc, "foreign_compaction_noted", False) and isinstance(items, list)
                     and any(item.get("type") in responses_api.COMPACTION_ITEMS for item in items)):
@@ -1281,6 +1280,15 @@ def make_handler(target: Service | Router):
             except ValueError as e:
                 raise ResponsesError(str(e), "tool_choice") from None
             kw = responses_api.template_kwargs(req)
+            updates = ()
+            if req.get("tool_choice") != "none":
+                key = req.get("prompt_cache_key")
+                session = key if isinstance(key, str) and key else self._session_id(req)
+                declared = kw.get("_prompt_tools", tools)
+                header, updates = self.svc.response_tools.replay(session, req, declared)
+                if updates or header is not declared:
+                    kw["_prompt_tools"] = header
+            messages = responses_api.input_messages(req, updates)
             validator = None
             try:
                 fmt = responses_api.text_format(req)
