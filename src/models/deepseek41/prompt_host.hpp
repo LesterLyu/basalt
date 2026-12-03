@@ -44,6 +44,7 @@ public:
     uint8_t* act = nullptr;             ///< [share_rows][kNativeActBytes] the CPU's quantized activations
     int share_rows = 0;                 ///< most tokens of a short read
     std::vector<float> embed;           ///< [kEmbedRows][4 streams][n_embd]
+    size_t engram_rows_bytes = 0;
     float* engram_rows = nullptr;       ///< [kEngramRows * n_cols][row_values] dequantized, pinned: two staging pieces
     std::vector<uint8_t> engram_raw[2]; ///< a chunk's Engram reads and the next one's: [layer][kMaxChunk * n_cols][row_bytes]
     size_t engram_layer = 0;            ///< bytes of one layer in engram_raw

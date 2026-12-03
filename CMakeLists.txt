@@ -96,6 +96,7 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
 endif()
 # CCCL in CUDA 13.2 and later rejects cl.exe's traditional preprocessor (C1189); nvcc's default Windows host is cl.exe.
 if(WIN32)
+  add_compile_definitions(NOMINMAX)
   file(TO_CMAKE_PATH "${CMAKE_CUDA_HOST_COMPILER}" _cuda_host)
   get_filename_component(_cuda_host "${_cuda_host}" NAME)
   string(TOLOWER "${_cuda_host}" _cuda_host)

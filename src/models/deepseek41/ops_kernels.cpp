@@ -572,8 +572,8 @@ public:
                 return true;
             }
             if (attempt == 0 && tier_) {
-                // A racing device allocation may have consumed headroom. Recalculate the remaining deficit.
-                cudaGetLastError();
+                cudaDeviceSynchronize();
+                tier_->shrink();
                 continue;
             }
             if (attempt == 1 && tier_) {

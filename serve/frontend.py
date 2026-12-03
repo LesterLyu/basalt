@@ -1685,7 +1685,7 @@ class OutputParser(CodeTracker):
                             self._param_wait_tags = True
                             self._param_tail = rest[-(len(PARAM_END) - 1):]
                     return out
-                value = self.buf[self.sp:end]
+                value = rest[:end]
                 if value.startswith("\n"):
                     value = value[1:]
                 if value.endswith("\n"):

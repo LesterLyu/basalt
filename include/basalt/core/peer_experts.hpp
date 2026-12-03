@@ -323,7 +323,7 @@ private:
         if (status == cudaSuccess) device_scratch_bytes_ += bytes;
         return status;
     }
-    bool launch_layout(int64_t layer, const kernels::NativeExpertLayout& L, const float* x, const int32_t* ids, int64_t n_tok,
+    bool launch_layout_impl(int64_t layer, const kernels::NativeExpertLayout& L, const float* x, const int32_t* ids, int64_t n_tok,
                        int64_t k, const int32_t* kind, std::string& err, float* out,
                        const kernels::NativeExpertLayout* const* layouts = nullptr, int plan_index = 0, bool mixed = false);
 };

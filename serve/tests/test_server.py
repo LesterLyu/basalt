@@ -3525,7 +3525,7 @@ class ThinkingBudget(unittest.TestCase):
     def test_thinking_budget_caps_the_thinking_not_the_reply_on_the_text_path(self):
         # the engine answers PT with the pass's cap (the budget); that must not become the total cap
         self.engine.max_context = 16384
-        self.engine.THOUGHT = ThinkingEngine.LONG_THOUGHT[:736]0           # far longer than any budget below
+        self.engine.THOUGHT = ThinkingEngine.LONG_THOUGHT[:7360]           # far longer than any budget below
         self._pt_engine()
         for field in ({"thinking_budget_tokens": 800}, {"reasoning_budget": 800},
                       {"thinking": {"type": "enabled", "budget_tokens": 800}}):
@@ -3546,7 +3546,7 @@ class ThinkingBudget(unittest.TestCase):
 
     def test_thinking_budget_over_max_tokens_is_still_capped_by_max_tokens(self):
         self.engine.max_context = 16384
-        self.engine.THOUGHT = ThinkingEngine.LONG_THOUGHT[:736]0
+        self.engine.THOUGHT = ThinkingEngine.LONG_THOUGHT[:7360]
         self._pt_engine()
         code, b = self.openai(max_tokens=1000, thinking_budget_tokens=5000)
         self.assertEqual(code, 200, b)
@@ -3554,7 +3554,7 @@ class ThinkingBudget(unittest.TestCase):
 
     def test_thinking_budget_on_the_anthropic_route_keeps_max_tokens(self):
         self.engine.max_context = 16384
-        self.engine.THOUGHT = ThinkingEngine.LONG_THOUGHT[:736]0
+        self.engine.THOUGHT = ThinkingEngine.LONG_THOUGHT[:7360]
         self._pt_engine()
         for stream in (False, True):
             with self.subTest(stream=stream):

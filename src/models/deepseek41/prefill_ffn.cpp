@@ -279,7 +279,7 @@ public:
             for (const auto& [name, rows] : shexp)
                 if (const DevTensor* t = m_.tensor(il, name); t && mmq::fits(t->type, rows)) add(all, t->type, rows);
         for (const auto& [t, rows] : all) mmq::load(t, rows);
-        if (tier_->share_for(tl))   // every second card runs its block's prompt products
+        if (tier_->peer_share())   // every second card runs its block's prompt products
             for (const auto& p : tier_->peers()) {
                 const core::OnDevice od(p->device());
                 for (const auto& [t, rows] : routed) mmq::load(t, rows);

@@ -683,7 +683,7 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
   const GiB = 1024 ** 3;
   drawHw({ gpus: [], cpu: 25, cpu_ccd: [42.4, null, 0], ram_used: 60 * GiB, ram_total: 64 * GiB,
     ram_parts: { experts: 20 * GiB, other: 40 * GiB, page_cache: 16 * GiB } }, { gpus: [], cpu_name: "Test" }, { gpus: [] }, {});
-  globalThis.out = { tab, apiKey, hwHtml: $("#p-hw").innerHTML };`, ctx);
+  globalThis.out = { tab, apiKey, hwHtml: $("#hardware").innerHTML };`, ctx);
 process.stdout.write(JSON.stringify(ctx.out));
 """
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:

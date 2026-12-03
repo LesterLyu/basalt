@@ -29,7 +29,7 @@ class CancelledPromptBookkeeping(unittest.TestCase):
         engine._solo_kept(1, len(prompt), [])
         self.assertEqual(engine.slot_held[1], 12)
         self.assertEqual(engine.pick_slot([0, 12], len(prompt) + 1), 1)
-        self.assertFalse(engine._resumes(1, [0, 0], len(prompt)))
+        self.assertEqual(engine.pick_slot([0, 0], len(prompt)), 0)
 
     def test_solo_cancel_does_not_invent_unreported_progress(self):
         engine = PickSlot().engine(1)

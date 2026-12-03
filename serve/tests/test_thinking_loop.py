@@ -46,6 +46,7 @@ class ThinkingLoopTest(unittest.TestCase):
                 engine = MockEngine(tok, [repeat, next_thought + dialect.reasoning_close + answer])
                 engine.scripts[-1] = tok.encode(next_thought + dialect.reasoning_close + answer) + end
                 svc = Service(engine, tok, dialect.template(""), dialect=dialect)
+                svc.answer_room = 0  # isolate loop recovery from the answer-budget continuation
                 original = tok.encode("original prompt")
                 events = list(svc.run(original, True, None, 1024, {}, threading.Event()))
                 reasoning = "".join(v.text for k, v in events if k == "event" and v.kind == "reasoning")
@@ -87,7 +88,7 @@ class ThinkingLoopTest(unittest.TestCase):
                               {"reasoning_budget_tokens": budget}, threading.Event()))
         reasoning = "".join(v.text for k, v in events if k == "event" and v.kind == "reasoning")
         self.assertIn(THINKING_LOOP_REMINDER, reasoning)
-        self.assertEqual(len(reasoning), budget + len(dialect.reasoning_close.split("</think>")[0]))
+        self.assertEqual(len(reasoning), budget + len((dialect.reasoning_wrap_up or dialect.reasoning_close).split("</think>")[0]))
         self.assertEqual(events[-1][1]["finish"], "stop")
 
     def test_tight_budget_skips_the_reminder_but_disabled_guard_does_not_intervene(self):

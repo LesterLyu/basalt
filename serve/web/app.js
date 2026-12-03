@@ -332,6 +332,7 @@ function setTab(t, updateHash = true) {
   storeSet("basalt.tab3", tab);
   storeSet("basalt.overviewTab", overviewTab);
   draw(); drawPanes();
+  scheduleHotspots();
 }
 window.addEventListener("hashchange", () => setTab(linkedTab() || overviewTab, false));
 $("#tabs").addEventListener("click", e => { const b = e.target.closest("button[data-t]"); if (b) setTab(b.dataset.t); });
@@ -987,7 +988,7 @@ async function hotspotRequest(action = "status") {
     return null;
   } finally { hotspotBusy = false; drawHotspots(); }
 }
-$("#expert-hotspots").addEventListener("toggle", () => { if ($("#expert-hotspots").open) hotspotRequest(); });
+$("#expert-hotspots").addEventListener("toggle", scheduleHotspots);
 $("#hotspot-toggle").onclick = () => hotspotRequest(hotspot?.recording ? "pause" : "start");
 $("#hotspot-reset").onclick = () => hotspotRequest("reset");
 $("#hotspot-phase").onchange = drawHotspots;
@@ -1041,9 +1042,13 @@ async function exportHotspots(markdown) {
 }
 $("#hotspot-csv").onclick = () => exportHotspots(false);
 $("#hotspot-md").onclick = () => exportHotspots(true);
-async function pollHotspots() {
-  if (tab === "hw" && $("#expert-hotspots").open) await hotspotRequest();
-  setTimeout(pollHotspots, 2000);
+let hotspotTimer = null;
+function scheduleHotspots() {
+  if (hotspotTimer !== null) clearTimeout(hotspotTimer);
+  hotspotTimer = null;
+  if (tab !== "hw" || !$("#expert-hotspots").open) return;
+  void hotspotRequest();
+  hotspotTimer = setTimeout(scheduleHotspots, 2000);
 }
 
 /* ---- logs: a level class per line, a warning count, the footer ticker, a filter ---- */
@@ -1252,4 +1257,4 @@ async function resetTotals() {
 
 $("#host").textContent = location.host;
 fetch("health").then(r => r.json()).then(h => { $("#keyed").hidden = !h.api_key; }).catch(() => {});
-drawPanes(); connectState(); connectLogs(); pollHotspots();
+drawPanes(); connectState(); connectLogs(); scheduleHotspots();

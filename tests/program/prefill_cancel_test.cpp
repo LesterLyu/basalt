@@ -66,15 +66,18 @@ public:
     }
     model::Result set_logit_bias(const float*) override { return {}; }
     size_t running_bytes() const override { return sizeof(hash_); }
-    model::Result save_running(uint8_t* dst, int64_t pos) override {
-        if (!can_continue_prefill(pos)) return {model::Status::Error, "saved incomplete layers"};
-        std::memcpy(dst, &hash_, sizeof(hash_));
+    model::Result running_state(int64_t pos, bool save, core::RunningState& state) override {
+        state.head.resize(sizeof(hash_));
+        if (save) {
+            if (!can_continue_prefill(pos)) return {model::Status::Error, "saved incomplete layers"};
+            std::memcpy(state.head.data(), &hash_, sizeof(hash_));
+        }
         return {};
     }
-    model::Result restore_running(const uint8_t* src, int64_t pos) override {
+    model::Result running_restored(int64_t pos, const uint8_t* head) override {
         rewind(pos);
         uint64_t saved = 0;
-        std::memcpy(&saved, src, sizeof(saved));
+        std::memcpy(&saved, head, sizeof(saved));
         if (saved != hash_) return {model::Status::Error, "checkpoint hash differs"};
         tail_ = 0;
         return {};
@@ -83,14 +86,13 @@ public:
 
 class CpuModel final : public model::LoadedModel {
     model::ModelDesc desc_;
-    bool pause_;
 public:
-    explicit CpuModel(bool pause) : pause_(pause) { desc_.arch = "test"; desc_.n_vocab = 1024; }
+    CpuModel() { desc_.arch = "test"; desc_.n_vocab = 1024; }
     const model::ModelDesc& desc() const override { return desc_; }
-    model::Result make_session(std::unique_ptr<model::ModelSession>& out) override {
-        out = std::make_unique<CpuSession>(pause_);
-        return {};
-    }
+    model::Result plan(const model::LoadRequest&, core::LoadPlan&,
+                       std::vector<std::unique_ptr<model::ModelSession>>&) override { return {}; }
+    model::Result attach(const model::LoadRequest&,
+                         std::vector<std::unique_ptr<model::ModelSession>>&) override { return {}; }
 };
 
 class CpuAdapter final : public model::ModelAdapter {
@@ -98,9 +100,9 @@ public:
     const char* arch() const override { return "test"; }
     std::string validate(const GgufFile&) const override { return {}; }
     model::ModelDesc describe(const GgufFile&) const override { return {}; }
-    model::Result load(const model::LoadRequest&, std::unique_ptr<model::LoadedModel>&) const override { return {}; }
     model::TokenizerSpec tokenizer_spec() const override { return {}; }
-    int max_expert_cards() const override { return 0; }
+    int max_slots() const override { return 2; }
+    program::GpuModes gpu_modes() const override { return {}; }
     model::TokenNames token_names() const override { return {}; }
     PreTokenizer pretokenizer() const override { return {}; }
     program::grammar::ToolForm tool_form() const override { return {}; }
@@ -136,8 +138,12 @@ int main(int argc, char** argv) {
         o.conversation_cache_min_tokens = 1;
         core::ModelFile file;
         CpuAdapter adapter;
-        CpuModel model(argc > 2 && std::strcmp(argv[2], "pause") == 0);
-        return program::serve::run_session(o, file, adapter, model);
+        model::Started started;
+        started.model = std::make_unique<CpuModel>();
+        const bool pause = argc > 2 && std::strcmp(argv[2], "pause") == 0;
+        for (int i = 0; i < o.batch; ++i)
+            started.sessions.push_back(std::make_unique<CpuSession>(pause));
+        return program::serve::run_session(o, file, adapter, started);
     }
     const auto self = std::filesystem::absolute(argv[0]).string();
     const auto log = (std::filesystem::temp_directory_path() / "basalt_prefill_cancel_test.log").string();

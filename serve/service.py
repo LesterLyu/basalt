@@ -2171,7 +2171,7 @@ class Service:
                                     period = loop.push(t, clean) if loop is not None else 0
                                     thought += 1
                                     if period:
-                                        if not reminded:
+                                        if period > 1 and not reminded:
                                             note = self.tok.encode(THINKING_LOOP_REMINDER)
                                             close = self.tok.encode(self.dialect.reasoning_close + (force or ""),
                                                                     parse_special=True)

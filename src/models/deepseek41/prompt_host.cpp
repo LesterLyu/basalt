@@ -90,6 +90,7 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
             err = "deepseek41: out of host memory for the Engram staging pieces";
             return false;
         }
+        engram_rows_bytes = rows_bytes;
         bytes_ += rows_bytes;
         engram_layer = (size_t) prefillp::kMaxChunk * cols * en.row_bytes;
         for (std::vector<uint8_t>& r : engram_raw) take(r, engram_layer * en.layers.size());
@@ -129,7 +130,7 @@ void PromptHost::memory_usage(core::MemoryUsage& usage) const {
     usage.host["expert_staging"] += expert_staging_bytes_;
     usage.host["prefill_activations"] += activation_bytes_;
     usage.host["embedding_workspace"] += embed.capacity() * sizeof(float);
-    usage.host["engram_workspace"] += engram_rows.capacity() * sizeof(float);
+    usage.host["engram_workspace"] += engram_rows_bytes;
     for (const auto& raw : engram_raw) usage.host["engram_workspace"] += raw.capacity();
     for (const auto& image : images_)
         usage.host["vision_workspace"] += image.picture.rgb.capacity() + image.patches.capacity() * sizeof(float);

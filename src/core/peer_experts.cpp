@@ -456,18 +456,18 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
     L.gate_softcap = f.gate_softcap;
     L.up_softcap = f.up_softcap;
     L.gelu = f.gelu;
-    return launch_layout(layer, L, x, ids, n_tok, k, kind, err, out);
+    return launch_layout_impl(layer, L, x, ids, n_tok, k, kind, err, out);
 }
 
 bool PeerExperts::launch_plain(int64_t layer, const kernels::NativeExpertLayout& L, const float* x, const int32_t* ids,
                                int64_t k, const int32_t* kind, std::string& err) {
-    return launch_layout(layer, L, x, ids, 1, k, kind, err, rows_map_);
+    return launch_layout_impl(layer, L, x, ids, 1, k, kind, err, rows_map_);
 }
 
 bool PeerExperts::launch_window(int64_t layer, const kernels::NativeExpertLayout& L, const float* x, const int32_t* ids,
                                 int64_t n_tok, int64_t k, const int32_t* kind, std::string& err,
                                 const kernels::NativeExpertLayout* const* layouts, float* device_rows) {
-    return launch_layout(layer, L, x, ids, n_tok, k, kind, err, device_rows ? device_rows : rows_map_, layouts);
+    return launch_layout_impl(layer, L, x, ids, n_tok, k, kind, err, device_rows ? device_rows : rows_map_, layouts);
 }
 
 bool PeerExperts::launch_rows(int64_t layer, const kernels::NativeExpertLayout& L, const float* x, const int32_t* ids, int64_t n,
@@ -475,7 +475,7 @@ bool PeerExperts::launch_rows(int64_t layer, const kernels::NativeExpertLayout& 
     if (n < 0 || n > kRowBatch) { err = "peer experts: row batch too large"; return false; }
     int32_t kind[kRowBatch];
     for (int64_t i = 0; i < n; ++i) kind[i] = 2;
-    return launch_layout(layer, L, x, ids, n, 1, kind, err, out, layouts);
+    return launch_layout_impl(layer, L, x, ids, n, 1, kind, err, out, layouts);
 }
 
 float* PeerExperts::map_rows(float* host, std::string& err) {
@@ -681,6 +681,11 @@ bool PeerExperts::run_fetched(std::string& err) {
 }
 
 bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout& L, const float* x, const int32_t* ids,
+                                int64_t n_tok, int64_t k, const int32_t* kind, std::string& err, float* out) {
+    return launch_layout_impl(layer, L, x, ids, n_tok, k, kind, err, out);
+}
+
+bool PeerExperts::launch_layout_impl(int64_t layer, const kernels::NativeExpertLayout& L, const float* x, const int32_t* ids,
                                 int64_t n_tok, int64_t k, const int32_t* kind, std::string& err, float* out,
                                 const kernels::NativeExpertLayout* const* layouts, int plan_index, bool mixed) {
     if (layouts) {
@@ -707,7 +712,7 @@ bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout
             }
             // Distinct pinned plans stay alive until finish(). Device metadata and scratch
             // are reused in stream order without waiting on the host between formats.
-            if (!launch_layout(layer, f, x, ids, n_tok, k, mask, err, out, nullptr, next_plan++, true)) return false;
+            if (!launch_layout_impl(layer, f, x, ids, n_tok, k, mask, err, out, nullptr, next_plan++, true)) return false;
         }
         return true;
     }

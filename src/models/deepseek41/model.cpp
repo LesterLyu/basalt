@@ -208,6 +208,7 @@ bool DsModel::load_overlay(const std::string& path, std::string& err) {
     return true;
 }
 
+bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
     core::MemoryAuditScope weight_audit("model-weights");
     // dense tensors to the device; the token embedding and the Engram table stay in the file
     uint64_t total = 0;

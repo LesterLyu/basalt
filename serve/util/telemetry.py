@@ -22,27 +22,34 @@ _nvml_lib = None
 _nvml_ready = False
 
 
+def _open_nvml():
+    if os.name == "nt":
+        names = [("nvml.dll", 0x800)]  # LOAD_LIBRARY_SEARCH_SYSTEM32
+        for key in ("ProgramW6432", "ProgramFiles"):
+            root = os.environ.get(key)
+            if root:
+                names.append((os.path.join(root, "NVIDIA Corporation", "NVSMI", "nvml.dll"), 0x900))
+        for name, mode in dict.fromkeys(names):
+            try:
+                return ctypes.CDLL(name, winmode=mode)
+            except OSError:
+                continue
+    else:
+        for name in ("libnvidia-ml.so.1", "libnvidia-ml.so"):
+            try:
+                return ctypes.CDLL(name)
+            except OSError:
+                continue
+    return None
+
+
 def _load_nvml():
     """Load and initialize the NVML shared library once per process; None when unavailable."""
     global _nvml_lib, _nvml_ready
     with _nvml_lock:
         if _nvml_ready:
             return _nvml_lib
-        names = ["libnvidia-ml.so.1", "libnvidia-ml.so"]
-        if sys.platform == "win32":
-            # Windows ships NVML as nvml.dll (System32); the .so names never load there, which left
-            # /metrics with an empty gpus list and the dashboard showing "No GPU readings".
-            names = ["nvml.dll"]
-            nvml_dll = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "System32", "nvml.dll")
-            if os.path.exists(nvml_dll):
-                names.insert(0, nvml_dll)
-        lib = None
-        for n in names:
-            try:
-                lib = ctypes.CDLL(n)
-                break
-            except OSError:
-                continue
+        lib = _open_nvml()
         if lib is None:
             _nvml_ready = True
             return None

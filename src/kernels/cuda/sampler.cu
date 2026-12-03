@@ -1831,7 +1831,7 @@ bool wide_buffers(void* stream, int n_vocab, WideBuffers& out) {
             (void) cudaGetLastError();
             return false;
         }
-        note_sampler_allocation(device, 4 * row + 2 * chunks + state + temp);
+        note_sampler_allocation(device, bytes);
         if (slot->base != nullptr) retired.push_back(slot->base);
         slot->base = base;
         slot->n_vocab = n_vocab;
