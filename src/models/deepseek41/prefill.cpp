@@ -253,11 +253,10 @@ public:
             rates[c].rows1 = rp.sm_hz * prefill::kMmqMacsPerSmCycle / macs;
             rates[c].sm_hz0 = rm.sm_hz;
         }
-        const int64_t pairs = (int64_t) std::min(cap_, total_tokens) * (int64_t) g_.n_used;
-        uint64_t ahead_need[2] = {0, 0};
+        const prefillp::Dims dims = m_.prompt_dims();
+        const uint64_t ahead_need = prefillp::use_ahead(dims, cap_, total_tokens) ? prefillp::ahead_bytes(dims, cap_) : 0;
         uint64_t floor_c[2] = {0, 0};
         for (int c = 0; c < 2; ++c) {
-            if (pairs >= prefillp::kAheadPairs) ahead_need[c] = prefillp::ahead_bytes(m_.prompt_dims(), cap_);
             std::string te;
             if (const core::ExpertTier* t = op_[c] ? op_[c]->expert_tier(te) : nullptr) floor_c[c] = t->free_floor();
         }
@@ -280,8 +279,8 @@ public:
             const int p = 1 - c;
             const prefill::PeerShare::Dims d = make_dims(lrows, bufs);
             const uint64_t need_peer =
-                prefill::PeerShare::peer_bytes(d) + ahead_need[p] + std::max(kSplitShareHeadroom, floor_c[p]);
-            const uint64_t need_main = basalt::prefill::mmq::q8_bytes(2048, g_.n_embd) + ahead_need[c] +
+                prefill::PeerShare::peer_bytes(d) + ahead_need + std::max(kSplitShareHeadroom, floor_c[p]);
+            const uint64_t need_main = basalt::prefill::mmq::q8_bytes(2048, g_.n_embd) + ahead_need +
                                        std::max(kSplitShareHeadroom, floor_c[c]);
             uint64_t free_p = 0, free_m = 0, tot = 0;
             std::string why;
