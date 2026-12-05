@@ -211,7 +211,7 @@ public:
                 host += sc->host_bytes + sc->dec.host_bytes + sc->wide.host_bytes;
             }
             const size_t ring_cap = active ? ring_cap_ : saved.ring_cap;
-            if (ring_cap > 0) prefill += 2 * (ring_cap * stride_ + expert_past());
+            if (ring_cap > 0) prefill += expert_ring_bytes((int) ring_cap);
             usage.device(dev, "kv_state", pk_[(size_t) c].backing());
             usage.device(dev, "scratch", scratch);
             usage.device(dev, "mmq_buffers", mmq);
@@ -223,7 +223,7 @@ public:
         dfly_.memory_usage(usage, m_.card_device(m_.head_card()));
         usage.host["decode_workspace"] += (hist_.capacity() + picks_.capacity()) * sizeof(int32_t);
         usage.host["prefill_activations"] += cpu_prefill_bytes_;
-        uint64_t engram = lookup_host_.capacity() * sizeof(float);
+        uint64_t engram = next_pf_.raw.capacity() + next_pf_.valid.capacity() * sizeof(float);
         for (const auto& p : pf_) engram += p.raw.capacity() + p.valid.capacity() * sizeof(float);
         usage.host["engram_workspace"] += engram;
     }

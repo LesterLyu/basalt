@@ -72,7 +72,6 @@ void Hy4Model::memory_usage(core::MemoryUsage& usage) const {
     }
     usage.host["embedding_weights"] += embd_.capacity();
     if (engram_) usage.host["engram_reader"] += engram_->allocated_bytes();
-    for (const auto& shared : shared_tier_) usage.host["expert_staging"] += shared.staging_bytes;
 }
 
 size_t Hy4Model::expert_stride() const {

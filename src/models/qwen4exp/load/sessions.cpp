@@ -2,6 +2,9 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/elastic_kv.hpp"
+#ifdef _WIN32
+#include "basalt/core/vmm.hpp"
+#endif
 #include "context.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 
@@ -241,7 +244,13 @@ int sessions(Context& context) {
     // streaming (its pools are a fixed set of VRAM pages) nor with --vram-elastic (that resizes the same tail).
     // With slots a session's base is smaller: the slots' sessions are many, and an idle or short one would hold its
     // whole base out of the expert cache.
-    const int64_t kv_floor = elastic_kv_floor(context);
+    int64_t kv_floor = elastic_kv_floor(context);
+#ifdef _WIN32
+    if (kv_floor > 0 && basalt::core::vmm::tcc_mode() && !basalt::core::vmm::can_map_device_memory()) {
+        basalt::log::info("basalt generate", "elastic KV: device VMM unavailable in TCC mode, using resident KV");
+        kv_floor = 0;
+    }
+#endif
     basalt::core::qsa_set_kv_elastic(kv_floor);
     struct KvElasticGuard {
         bool active = true;

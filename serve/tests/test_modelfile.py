@@ -156,8 +156,8 @@ class Vision(Tmp):
         cli = ["--engine-bin", str(self.engine_bin), "--model", path, "--gpu", "1,0", "--vision", "1"]
         a, used, file_words, cli_words = model_settings(build_parser(), cli)[0]
         plan = {"devices": [1, 0], "cards": [{"smi": 1}, {"smi": 0}], "spec": 3}
-        with mock.patch("serve.server.model_plan", return_value=plan), mock.patch("serve.server.gpu_card_name", return_value="card"):
-            cfg = check_model(a, file_words, cli_words, used, None)
+        with mock.patch("serve.server.gpu_card_name", return_value="card"):
+            cfg = check_model(a, file_words, cli_words, used, None, plan)
         i = cfg["args"].index("--vision-gpu")
         self.assertEqual(cfg["args"][i + 1], "0")
         self.assertEqual(vision_item(cfg["vision"], cfg), "vision=gpu1")
@@ -169,15 +169,17 @@ class Vision(Tmp):
         cli = ["--engine-bin", str(self.engine_bin), "--model", path, "--gpu", "0", "--vision", "1"]
         a, used, file_words, cli_words = model_settings(build_parser(), cli)[0]
         plan = {"devices": [0], "cards": [{"smi": 0}], "spec": 3}
-        with mock.patch("serve.server.model_plan", return_value=plan), mock.patch("serve.server.gpu_card_name", return_value="card"), \
+        with mock.patch("serve.server.gpu_card_name", return_value="card"), \
                 redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
-            check_model(a, file_words, cli_words, used, None)
+            check_model(a, file_words, cli_words, used, None, plan)
 
     def test_deepseek_numbered_vision_stays_in_the_engine(self):
         meta = {**META, "gguf_kv": {"general.architecture": "deepseek41"}}
         path = self.build(vision=True, meta=meta)
         cfg = modelfile.model_config(modelfile.ModelSpec(path, vision="1"), str(self.engine_bin))
-        self.assertEqual(cfg["vision"], {"mode": "dynamic", "gpu": True, "card": 1})
+        self.assertEqual(cfg["vision"], {
+            "mode": "dynamic", "gpu": True, "card": 1, "engine_bin": str(self.engine_bin),
+        })
         self.assertIn("--vision", cfg["args"])
         self.assertNotIn("--vision-external", cfg["args"])
         self.assertNotIn("vision_bin", cfg["vision"])
