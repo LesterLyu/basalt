@@ -93,6 +93,18 @@ class Parsing(unittest.TestCase):
                                          {"type": "function_call_output", "call_id": "c", "output": "x"}]})
         self.assertEqual(msgs[1]["tool_calls"][0]["function"]["arguments"], {"arguments": "{\"a"})
 
+    def test_agent_messages_replay_readable_context_after_delegation(self):
+        message = {"type": "agent_message", "author": "/root", "recipient": "/root/pagoda",
+                   "content": [{"type": "input_text", "text": "Build a voxel pagoda."},
+                               {"type": "encrypted_content", "encrypted_content": "opaque"}]}
+        reply = {"type": "agent_message", "author": "/root/pagoda", "recipient": "/root",
+                 "content": [{"type": "input_text", "text": "The scene is ready."}]}
+        self.assertEqual(input_messages({"input": [message, reply]}), [
+            {"role": "user", "content": 'Agent message from "/root" to "/root/pagoda":\nBuild a voxel pagoda.'
+                                         "\n[Encrypted agent content unavailable locally.]\n"},
+            {"role": "user", "content": 'Agent message from "/root/pagoda" to "/root":\nThe scene is ready.'},
+        ])
+
     def test_unsupported_items_are_named(self):
         for items, param in (([{"type": "item_reference", "id": "msg_1"}], "input[0]"),
                              ([{"type": "web_search_call"}], "input[0].type"),
@@ -671,6 +683,7 @@ class ToolRoundTrip(Server):
         fc = output[2]
         self.assertEqual((fc["name"], json.loads(fc["arguments"]), fc["status"]),
                          ("exec_command", {"cmd": "cat a.txt"}, "completed"))
+        self.assertNotIn("encrypted_function_args", fc)
         self.assertTrue(fc["call_id"])
         added = next(e for e in events if e["type"] == "response.output_item.added"
                      and e["item"]["type"] == "function_call")
@@ -700,6 +713,7 @@ class ToolRoundTrip(Server):
         ns, custom = r["output"]
         self.assertEqual((ns["type"], ns["namespace"], ns["name"], json.loads(ns["arguments"])),
                          ("function_call", "multi_agent_v1", "spawn_agent", {"message": "hi"}))
+        self.assertNotIn("encrypted_function_args", ns)
         self.assertEqual((custom["type"], custom["name"], custom["input"]),
                          ("custom_tool_call", "apply_patch", "*** Begin Patch"))
         msgs = input_messages({"input": [{"role": "user", "content": "go"}, ns, custom,
@@ -708,6 +722,31 @@ class ToolRoundTrip(Server):
                                           "output": "2"}]})
         self.assertEqual([c["function"]["name"] for c in msgs[1]["tool_calls"]],
                          ["multi_agent_v1.spawn_agent", "apply_patch"])
+
+    def test_codex_collaboration_calls_mark_local_arguments_as_plaintext(self):
+        for name in ("spawn_agent", "send_message", "followup_task"):
+            with self.subTest(tool=name):
+                message = "Create one HTML file with a voxel pagoda."
+                script = (f"</think>\n\n<tool_call>\n<function=collaboration.{name}>\n"
+                          f"<parameter=message>\n{message}\n</parameter>\n"
+                          "</function>\n</tool_call><|im_end|>")
+                self.engine.scripts = [self.tok.encode(script, parse_special=True)]
+                self.engine.script = self.engine.scripts[0]
+                tool = {"type": "namespace", "name": "collaboration", "tools": [
+                    {"type": "function", "name": name, "strict": False,
+                     "parameters": {"type": "object", "properties": {
+                         "message": {"type": "string", "encrypted": True}}}}]}
+                code, events = self.post({"model": "basalt", "stream": True, "input": [
+                    {"role": "user", "content": "Delegate the scene."},
+                    {"type": "additional_tools", "tools": [tool]},
+                ]})
+                self.assertEqual(code, 200, events)
+                items = [e["item"] for e in events if e.get("item", {}).get("type") == "function_call"]
+                self.assertEqual(len(items), 2)
+                items.append(events[-1]["response"]["output"][-1])
+                for item in items:
+                    self.assertEqual(item["encrypted_function_args"], [])
+                self.assertEqual(json.loads(items[-1]["arguments"]), {"message": message})
 
     def test_unqualified_namespaced_patch_preserves_custom_payload_and_replay(self):
         patch = "*** Begin Patch\n*** Add File: test.txt\n+hello\n*** End Patch"

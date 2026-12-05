@@ -143,6 +143,25 @@ def _reasoning_text(item, param) -> str:
     return ""
 
 
+def _agent_content(item, param):
+    """Replay readable inter-agent context in a chat template's user role."""
+    for field in ("author", "recipient"):
+        if not isinstance(item.get(field), str) or not item[field]:
+            raise ResponsesError(f"agent_message needs a {field}", f"{param}.{field}")
+    content = item.get("content")
+    if not isinstance(content, list):
+        raise ResponsesError("agent_message content must be an array", param + ".content")
+    # A hosted model's private payload is opaque to a local model. Keep any readable parts beside it.
+    parts = [{"type": "text", "text": "\n[Encrypted agent content unavailable locally.]\n"}
+             if isinstance(part, dict) and part.get("type") == "encrypted_content" else part
+             for part in content]
+    message = _content(parts, param + ".content")
+    sender = json.dumps(item["author"], ensure_ascii=False)
+    recipient = json.dumps(item["recipient"], ensure_ascii=False)
+    header = f"Agent message from {sender} to {recipient}:\n"
+    return header + message if isinstance(message, str) else [{"type": "text", "text": header}, *message]
+
+
 def _arguments(raw, param) -> dict:
     """A function_call's arguments as the mapping the template renders; non-object arguments are kept as text."""
     if isinstance(raw, dict):
@@ -240,6 +259,10 @@ def input_messages(req: dict, tool_updates=()) -> list[dict]:
                 open_turn = None
                 thinking.clear()
                 messages.append({"role": "system" if role == "developer" else role, "content": content})
+        elif kind == "agent_message":
+            messages.append({"role": "user", "content": _agent_content(item, param)})
+            open_turn = None
+            thinking.clear()
         elif kind == "reasoning":
             text = _reasoning_text(item, param)
             if text:
@@ -800,6 +823,11 @@ class Assembler:
                     "name": name, "arguments": ""}
         if namespace:
             item["namespace"] = namespace
+        if item["type"] == "function_call" and namespace == "collaboration" and name in (
+            "spawn_agent", "send_message", "followup_task",
+        ):
+            # Codex uses an empty list to deliver model-generated message arguments as plaintext.
+            item["encrypted_function_args"] = []
         return item
 
     def finish(self, done: dict) -> list[dict]:
