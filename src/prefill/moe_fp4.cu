@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include "basalt/core/progress.hpp"
+#include <cstring>
 #include "basalt/log.hpp"
 
 
