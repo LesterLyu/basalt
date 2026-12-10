@@ -1228,7 +1228,7 @@ __device__ __forceinline__ void mbar_expect_tx(uint64_t* b, uint32_t bytes) {
 __device__ __forceinline__ void cp_arrive(uint64_t* b) {
     asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(smem_addr(b)) : "memory");
 }
-__device__ __forceinline__ void tma_load_2d(void* dst, const TmaDesc* map, int c0, int c1, uint64_t* bar) {
+__device__ __forceinline__ void tma_load_2d(void* dst, const MapBytes* map, int c0, int c1, uint64_t* bar) {
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
                  :
                  : "r"(smem_addr(dst)), "l"(map), "r"(c0), "r"(c1), "r"(smem_addr(bar))
@@ -1282,7 +1282,7 @@ __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_c
             job(task, j, tp, rb);
             const int row0 = a.bounds[j], cnt = a.bounds[j + 1] - row0, first = tp * S::kCols;
             const int ntiles = min(S::bt, (cnt - first + kTileTokens - 1) / kTileTokens);
-            const CUtensorMap* wm = reinterpret_cast<const CUtensorMap*>(&maps.w[j]);
+            const MapBytes* wm = &maps.w[j];
             // GATE: a lane pair copies whole 32-byte sectors of a row's codes (row (lane >> 1) + 16 i, the lane's
             // 16-byte half lane & 1); a lane copies the scales of row lane + 32 i
             int ctok[S::bt * 4] = {};

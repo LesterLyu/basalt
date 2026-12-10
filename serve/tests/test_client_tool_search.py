@@ -47,7 +47,7 @@ class ClientSearch(unittest.TestCase):
                          {"role": "user", "content": "Continue the task."}]}
         tok = ByteTokenizer()
         svc = Service(MockEngine(tok, "ok"), tok, DeepseekTemplate(), dialect=DeepSeek41())
-        text, _ = svc.render_text(input_messages(req), request_tools(req)[0], template_kwargs(req))
+        text, _, _ = svc.render_text(input_messages(req), request_tools(req)[0], template_kwargs(req))
         self.assertIn("### Available Tool Schemas", text)
         self.assertIn('<｜DSML｜ invoke name="$TOOL_NAME">', text)
         self.assertIn("mcp__docs.search", text)
@@ -93,7 +93,7 @@ class ClientSearch(unittest.TestCase):
                          {"role": "user", "content": "next question"}]}
         tok = ByteTokenizer()
         svc = Service(MockEngine(tok, "ok"), tok, DeepseekTemplate(), dialect=DeepSeek41())
-        text, _ = svc.render_text(input_messages(req), request_tools(req)[0], template_kwargs(req))
+        text, _, _ = svc.render_text(input_messages(req), request_tools(req)[0], template_kwargs(req))
         self.assertIn("previous thought", text)
         self.assertIn("mcp__docs", text)
         self.assertIn("### Available Tool Schemas", text)

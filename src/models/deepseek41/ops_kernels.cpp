@@ -1240,7 +1240,6 @@ public:
             }
             if (m_.has_overlay()) run_overlay(il, T, K, h_ids_, lk, stream, false);
             if (n_fetched) {
-                tier_->submit_fetch();
                 tier_->await_fetch(st);
                 const bool ok = dispatch_v8(true, ex_plan2_);
                 if (m_.has_overlay()) run_overlay(il, T, K, h_ids_, lk, stream, true);
@@ -1273,7 +1272,6 @@ public:
             if (nhits) gpu_share_L(L, plan, ex_plan_, nhits, entries);
             if (m_.has_overlay()) run_overlay(il, T, K, h_ids_, lk, stream, false);
             if (n_fetched) {
-                tier_->submit_fetch();
                 const int ng = make_plan(plan, true, entries);
                 tier_->await_fetch(st);
                 if (ng) gpu_share_L(L, plan, ex_plan2_, ng, entries);
@@ -1540,7 +1538,6 @@ public:
             dispatch_v8(false, ex_plan_);
             if (m_.has_overlay()) run_overlay(il, 1, K, lk.experts, lk, stream, false);
             if (n_fetched) {
-                tier_->submit_fetch();
                 tier_->await_fetch(st);
                 dispatch_v8(true, ex_plan2_);
                 if (m_.has_overlay()) run_overlay(il, 1, K, lk.experts, lk, stream, true);
@@ -1578,7 +1575,6 @@ public:
             }
             if (m_.has_overlay()) run_overlay(il, 1, K, lk.experts, lk, stream, false);
             if (n_fetched) {
-                tier_->submit_fetch();
                 ExpertPlan plan2;
                 const int ng = make_plan(plan2, true);
                 tier_->await_fetch(st);

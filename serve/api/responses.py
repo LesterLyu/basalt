@@ -318,7 +318,8 @@ def input_messages(req: dict, tool_updates=()) -> list[dict]:
         elif kind == "additional_tools":
             # Codex prepends these before developer instructions after compaction.
             # template_kwargs renders them as native tools, without demoting those instructions.
-            if i in leading_tools:
+            # An identified history item is metadata. Render new catalog revisions at their saved turn instead.
+            if i in leading_tools or item.get("id"):
                 continue
             found = item.get("tools")
             retired = item.get("_retired_tools", ())
@@ -334,8 +335,6 @@ def input_messages(req: dict, tool_updates=()) -> list[dict]:
         elif kind == "item_reference":
             raise ResponsesError("item references need stored responses, and this server keeps none: send the items "
                                  "themselves", param, "unsupported_parameter")
-        elif kind == "additional_tools":
-            continue                                # replayed tool declarations; the request's tools are the live set
         elif kind in COMPACTION_ITEMS:
             skipped_compaction = True
             open_turn = None
