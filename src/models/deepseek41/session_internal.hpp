@@ -144,6 +144,8 @@ public:
             }
         }
         if (prefill_) prefill_->memory_usage(usage);
+        if (vis_) usage.device(vis_->device(), "vision", vis_->device_bytes());
+        usage.host["decode_workspace"] += host_allocated_bytes_ + hist_.capacity() * sizeof(int32_t);
         if (drafter_ && usage.claim(drafter_.get())) usage.device(drafter_->device(), "dspark", drafter_->device_bytes());
     }
 
@@ -211,6 +213,7 @@ public:
     // session_prompt.cpp
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid&) override;
     void images_done() override;
+    void release_vision();
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid) override;
     model::Result kv_back(int64_t positions) override;
     // session_state.cpp
@@ -433,8 +436,10 @@ private:
     std::unique_ptr<VisionEncoder> vis_;
     int vis_merge_ = 3, vis_min_pixels_ = 0;
     bool vis_borrowed_ = false;
+    bool vis_peer_borrowed_ = false;
     std::vector<void*> allocs_;
     uint64_t allocated_bytes_[2] = {};
+    uint64_t host_allocated_bytes_ = 0;
     std::vector<int32_t> hist_;
     std::string dump_dir_, err_;
     int64_t whole_from_ = 0;   ///< the first position to save at or go back to, after a read that left rows short (prefillp::whole_from)

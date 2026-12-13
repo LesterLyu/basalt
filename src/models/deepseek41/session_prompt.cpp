@@ -137,48 +137,71 @@ model::Result Session::set_logit_bias(const float* bias) {
 
 model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid&) {
     std::string err;
-    core::OnDevice here(m_.card_device(0));   // the encoder runs on the run's first card
-    core::ExpertTier* t0 = op_[(size_t) 0] ? op_[(size_t) 0]->expert_tier(err) : nullptr;
+    const int device = m_.vision_device();
+    const int owner = split_ && device == m_.card_device(1) ? 1 : 0;
+    const bool on_main = device == m_.card_device(owner);
+    core::ExpertTier* t = nullptr;
+    {
+        core::OnDevice on(m_.card_device(owner));
+        if (op_[(size_t) owner]) t = op_[(size_t) owner]->expert_tier(err);
+    }
+    core::OnDevice here(device);
     if (!image_) {   // this slot's image buffers, filled per request
-        image_ = t0 ? m_.prompt_host().take_image() : nullptr;
+        image_ = t ? m_.prompt_host().take_image() : nullptr;
         if (!image_) return {model::Status::Error, err.empty() ? "deepseek41: no image buffers for this slot" : err};
     }
     vision::Image& img = image_->picture;
-    if (!vision::decode_image(data, bytes, img, err)) return {model::Status::Error, err};
+    if (!vision::decode_image(data, bytes, img, err)) { images_done(); return {model::Status::Error, err}; }
     // The encoder's weights and this picture's work buffers go above the VRAM reserve: in what the tier's extra copies
     // leave, else in the room of all its copies; images_done gives it back. The room is read on the encoder's card.
     const auto above_floor = [&] {
         size_t free_b = 0, total_b = 0;
         if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return true;
-        return !t0 || free_b >= t0->free_floor();
+        return !on_main || !t || free_b >= t->free_floor();
     };
-    const auto lend = [&] {
-        if (!t0) return false;
-        cudaStreamSynchronize(stream_on(0));
-        t0->lend_all();
+    const auto lend_main = [&] {
+        if (!on_main || !t) return false;
+        cudaStreamSynchronize(stream_on(owner));
+        t->lend_all();
         return true;
     };
+    if (vis_ && !vis_->fits(plan_image(img.w, img.h, vis_merge_, vis_min_pixels_))) release_vision();
     if (!vis_) {
         release_short_prompt();
-        cudaStreamSynchronize(stream_on(0));
+        cudaStreamSynchronize(stream_on(owner));
         vis_borrowed_ = true;
-        if (t0) t0->shrink();
+        if (on_main && t) t->shrink();
         vision::Mmproj mp;
         if (!m_.open_mmproj(mp, err)) { images_done(); return {model::Status::Error, err}; }
+        vis_merge_ = mp.hp().merge;
+        vis_min_pixels_ = mp.hp().min_pixels;
         vis_ = std::make_unique<VisionEncoder>();
-        bool loaded = vis_->init(mp, m_.vision_blas(), err);
-        if (!loaded && lend()) {
+        bool loaded = false;
+        if (!on_main && t && t->peer() && t->peer()->device() == device) {
+            const VisionPlan pl = plan_image(img.w, img.h, vis_merge_, vis_min_pixels_);
+            void* storage = nullptr;
+            uint64_t capacity = 0;
+            if (!t->borrow_peer_workspace(VisionEncoder::required_bytes(mp, pl), storage, capacity, err)) {
+                images_done();
+                return {model::Status::Error, err};
+            }
+            vis_peer_borrowed_ = true;
+            const core::OnDevice on(device);
+            loaded = vis_->init_borrowed(mp, m_.vision_blas(), storage, capacity, err);
+        } else {
+            const core::OnDevice on(device);
+            loaded = vis_->init(mp, m_.vision_blas(), err);
+        }
+        if (!loaded && lend_main()) {
             vis_ = std::make_unique<VisionEncoder>();
             err.clear();
             loaded = vis_->init(mp, m_.vision_blas(), err);
         }
         if (!loaded) { images_done(); return {model::Status::Error, err}; }
-        vis_merge_ = mp.hp().merge;
-        vis_min_pixels_ = mp.hp().min_pixels;
     }
     const VisionPlan pl = plan_image(img.w, img.h, vis_merge_, vis_min_pixels_);
     bool room = vis_->reserve(pl, err) && above_floor();
-    if (!room && lend()) {
+    if (!room && lend_main()) {
         err.clear();
         room = vis_->reserve(pl, err) && above_floor();
     }
@@ -195,22 +218,31 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
 }
 
 void Session::images_done() {
-    if (image_) {   // the picture's decode and patch rows leave with the request
-        std::vector<uint8_t>().swap(image_->picture.rgb);
-        std::vector<float>().swap(image_->patches);
-    }
+    release_vision();
+    if (image_) image_->release();
+}
+
+void Session::release_vision() {
     if (!vis_borrowed_) return;
     vis_borrowed_ = false;
     for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
     vis_.reset();
     std::string e;
-    for (int c = 0; c < nc_; ++c) {
-        core::OnDevice here(cs_[(size_t) c].dev);
-        if (core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr) {
+    const int device = m_.vision_device();
+    const int owner = split_ && device == m_.card_device(1) ? 1 : 0;
+    if (device != m_.device() && !m_.vision_blas().close(e))
+        basalt::log::warn("basalt deepseek41", "image product handle stays allocated: %s", e.c_str());
+    core::OnDevice here(m_.card_device(owner));
+    if (core::ExpertTier* t = op_[(size_t) owner] ? op_[(size_t) owner]->expert_tier(e) : nullptr) {
+        if (vis_peer_borrowed_) {
+            if (!t->return_peer_workspace(e))
+                basalt::log::warn("basalt deepseek41", "helper image workspace stays borrowed: %s", e.c_str());
+        } else if (device == m_.card_device(owner)) {
             if (!t->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
             t->grow();
         }
     }
+    vis_peer_borrowed_ = false;
 }
 
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid) {

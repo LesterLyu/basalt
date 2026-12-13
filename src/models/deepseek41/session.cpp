@@ -4,6 +4,7 @@
 namespace basalt::models::deepseek41 {
 
 Session::~Session() {
+    images_done();
     for (int c = 0; c < nc_; ++c) {
         set_card(c);
         if (drafter_ && c == drafter_card_ && stream_) drafter_->after_staging(stream_);
@@ -58,6 +59,7 @@ void Session::free_card(int c) {
 }
 
 bool Session::init(std::string& err) {
+    core::MemoryAuditScope memory_audit("session-init");
     nc_ = m_.cards() > 1 ? 2 : 1;
     split_ = nc_ > 1;
     xcut_ = m_.split_at();
@@ -92,6 +94,7 @@ bool Session::init(std::string& err) {
             return false;
         }
         erow_h_.push_back(h);
+        host_allocated_bytes_ += cols * W * sizeof(float);
     }
     if (cudaHostAlloc((void**) &h_next_, (size_t) W * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess ||
         cudaHostAlloc((void**) &h_emb4_, (size_t) kHcMult * (size_t) g_.n_embd * W * sizeof(float),
@@ -99,6 +102,7 @@ bool Session::init(std::string& err) {
         err = "out of pinned host memory for the session";
         return false;
     }
+    host_allocated_bytes_ += W * sizeof(int32_t) + (size_t) kHcMult * g_.n_embd * W * sizeof(float);
     // One pass per card: the first builds card 0's state in the members, set_card keeps it while the second
     // builds card 1's, and the session is back on card 0 when they are done.
     if (!init_drafter(err)) return false;   // first: the cards' regions hold its feature rows

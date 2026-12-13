@@ -296,9 +296,9 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.path = path_;
     s.fd = experts_fd();
     s.range = pack_.experts_range;
-    if (cards() == 1) {
+    if (cards() == 1 && tiers_.diag_tier_peer != 0) {
         s.gpus = gpus_;
-    } else {   // the card of a split runs its own tier alone: no peers, its homes on its own device
+    } else {   // a split card, or a main card whose visible helper is reserved for Vision, runs its own tier
         s.gpus.mode = program::GpuMode::One;
         s.gpus.cards.push_back({});
         s.gpus.cards.back().device = card_device(card);
@@ -367,7 +367,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     // runs only once every card's tier reports 0 file-backed experts.
     if (card == 0) {
         s.host.open = [this](std::string& err) {
-            if (tiers_.vision && !vision_blas().open(err)) return false;
+            if (tiers_.vision && vision_device() == device_ && !vision_blas().open(err)) return false;
             return prompt_host_.open(*this, 0, sessions(), tiers_.vision, err);
         };
         s.host.bytes = [this] { return prompt_host_.bytes() + (engram_ ? engram_->ram_bytes() : 0); };
@@ -788,6 +788,9 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         tiers_.vram_reserve_mib = reserve.mib;
     }
     gpus_ = req.gpus;
+    if (req.vision_device >= 0 && req.vision_device != device_ &&
+        (gpus_.cards.size() < 2 || req.vision_device != gpus_.cards[1].device))
+        return {model::Status::Error, "deepseek41: --vision-gpu must name the main card or its first helper"};
     drafter_card_ = 0;
     split_dsp_head_ = split_dsp_card0_ = 0;
     split_need_.clear();
