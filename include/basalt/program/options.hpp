@@ -138,6 +138,7 @@ struct CommonOptions {
     bool keep_main_expert_homes = false; ///< keep DeepSeek's main-GPU expert homes when RAM could hold copies
     bool exclusive_main_cache = false; ///< return DeepSeek's loanable experts from the GPU only when their slots are borrowed
     int main_promote_misses = 3;       ///< --ds-main-promote-misses: misses needed to cache a main-GPU expert
+    int pin_chunk_mib = 0;
     std::string spec_oracle;
     int draft_experts = model::flag_default::draft_experts;   ///< --draft-experts N: the drafter's routed experts each stage keeps (0: all)
     int drafter_device = model::flag_default::diag_drafter_gpu;   ///< --diag-drafter-gpu N: the CUDA device it runs on (-1: the main card)

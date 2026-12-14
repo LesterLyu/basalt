@@ -101,6 +101,7 @@ struct ExpertTierSpec {
     /// experts and kPromoteUses with the file's, the way the first model ran them.
     int admit_uses = 0;
     int main_promote_misses = 0;
+    uint64_t pin_chunk_bytes = 0;   ///< maximum ordinary registration size on bounded adapters, 0 for whole spans
     bool gpu_single_miss = false;
     bool keep_main_homes = false;   ///< place main GPU homes once, even when the full complement fits in RAM
     bool exclusive_main_cache = false; ///< the extra main GPU slots also own their weights
@@ -251,6 +252,7 @@ public:
     }
     bool malloc_slab_backed() const { return cache_.malloc_slab_backed(); }
     bool partial_lend() const { return !live_.empty(); }
+    bool segmented_homes() const { return s_.exclusive_main_cache && ext_.segmented(); }
     /// Leaves `bytes` device bytes free above the floor by giving up the fewest slots: the ones beside the base arena,
     /// then each layer's last base slots in proportion to its share (the arena's tail holds every layer's last ones).
     /// For a segmented base arena the most recently used experts move into the slots it keeps. False if the available
@@ -377,7 +379,7 @@ public:
     const kernels::cpu::NativeFmt& fmt(int layer) const { return fmt_[(size_t) layer]; }
 
     /// The VRAM slots open now, every layer's.
-    int64_t slots() const { return live_base() + (int64_t) n_layers_ * ext_per_layer_; }
+    int64_t slots() const { return live_base() + ext_.slots(); }
     /// The experts the GPUs hold now: the main card's (the caller's device) and each second card's slots and the VRAM their
     /// slots take; and the slots' sum, what the engine reports as its expert slots.
     struct CardSlots { int device = 0; int64_t slots = 0; uint64_t bytes = 0; };
@@ -421,7 +423,10 @@ public:
 private:
     bool plan_ext(std::string& err);
     bool open_ext(int64_t per_layer, std::string& err);
-    bool park_main_cache(std::string& err);
+    bool park_main_cache(std::string& err, uint64_t need = UINT64_MAX);
+    bool compact_homes() const { return s_.exclusive_main_cache && any_per_expert(); }
+    uint64_t home_bytes(int first, int count) const;
+    int fit_homes(int first, int limit, uint64_t free, uint64_t keep) const;
     bool return_main_cache(double arena_ms, std::string& err);
     bool reopen_base(int64_t n, std::string& err);
     /// A slot's copy on its way. `out` >= 0: the home it replaces is on its way to RAM place `place`.
@@ -458,6 +463,11 @@ private:
     void apply(const PeerMove& m);
     bool load_ram(core::LoadPlan& reads, std::string& err);
     bool land_ram(std::string& err);
+    void open_packed_spares();
+    uint64_t packed_spare_sizes(std::vector<uint64_t>& sizes) const;
+    int32_t take_spare(int layer, uint64_t bytes);
+    uint8_t* spare_ptr(int layer, int32_t place) const;
+    void finish_swap(int layer, int in, int out, int32_t place);
     bool open_share(size_t card, std::string& err);
     void fill_share_rates();
     // model::PeerHooks: each second card's plain slots and prompt share, the blocks dealt by the rooms they leave
@@ -630,14 +640,20 @@ private:
     std::vector<core::RamAllocation> ram_allocations_;
     std::vector<core::RamPin> ram_pins_;    ///< [layer] what each span's pin got
     std::vector<uint8_t*> ram_;             ///< [layer] cover_ + 1 pinned expert slots (or exact compact bytes when ram_compact_[layer])
-    std::vector<uint8_t> ram_compact_;      ///< [layer] 1 when v8 compact packing is active for this layer (homes_.file == 0)
+    uint64_t packed_file_bytes_ = 0;       ///< actual payload of the file-only experts at load
+    std::vector<uint8_t> ram_compact_;      ///< [layer] exact-sized RAM slots, including partial coverage
     std::vector<uint64_t> ram_compact_span_;///< [layer] exact byte span of compact-packed RAM experts in this layer
-    std::vector<uint64_t> ram_compact_off_; ///< [layer * n_expert + e] byte offset in ram_[layer] when ram_compact_[layer]
+    // A packed place can migrate between the original layer spans and the shared spare pool.
+    std::vector<uint8_t*> ram_compact_ptr_; ///< [layer * n_expert + e] live address, null for non-RAM homes
+    RamAllocation swap_ram_;
+    RamPin swap_pin_;
+    policy::PackedSwapPool packed_spares_;
+    uint64_t packed_main_swaps_ = 0, packed_peer_swaps_ = 0;
     core::policy::Homes homes_;
     std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order
     int cover_ = 0;                         ///< experts per layer in the RAM tier
     std::vector<int32_t> ram_idx_;          ///< [layer * n_expert + e] pinned slot or -1
-    std::vector<int32_t> spare_;            ///< [layer] pinned slot free for a home leaving the main card, or -1
+    std::vector<int32_t> spare_;            ///< [layer] uniform spare or compact swap permit, -1 while unavailable
     std::vector<uint64_t> prev_miss_;
     std::vector<uint64_t> last_miss_;       ///< [layer * n_expert + e] token + 1 of the last miss
     uint64_t token_ = 0;

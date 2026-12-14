@@ -9,6 +9,34 @@
 
 namespace basalt::core::policy {
 
+/// Equal-width staging shared by packed layers. A ticket belongs to one in-flight exchange
+/// until its GPU copies are complete. A busy place must never be used as a victim destination.
+class PackedSwapPool {
+    struct Place { uint64_t bytes; uint8_t* ptr; bool busy; };
+    std::vector<Place> places_;
+public:
+    void add(uint64_t bytes, uint8_t* ptr) { places_.push_back({bytes, ptr, false}); }
+    int size() const { return (int) places_.size(); }
+    int take(uint64_t bytes) {
+        for (int i = 0; i < size(); ++i) {
+            Place& p = places_[(size_t) i];
+            if (!p.busy && p.bytes == bytes) {
+                p.busy = true;
+                return i;
+            }
+        }
+        return -1;
+    }
+    uint8_t* destination(int ticket) const { return places_[(size_t) ticket].ptr; }
+    void finish(int ticket, uint8_t*& incoming, uint8_t*& outgoing) {
+        Place& p = places_[(size_t) ticket];
+        outgoing = p.ptr;
+        p.ptr = incoming;
+        incoming = nullptr;
+        p.busy = false;
+    }
+};
+
 constexpr int kPromoteWindow = 64;              // tokens within which a repeat miss earns a VRAM slot
 constexpr uint64_t kPieceBytes = 1ull << 20;    // largest single promotion copy
 constexpr int kPeerGapPieces = 3;               // second card exchange pieces per layer: about what one head leaves its bus
@@ -140,6 +168,38 @@ inline Place place_of_rank(const Homes& h, int copies, int r) {
     if (r - h.main < lead) return Place::Ram;
     if (r - h.main - lead < h.peer) return Place::Peer;
     return r < h.main + h.peer + h.ram ? Place::Ram : Place::File;
+}
+
+/// A RAM column holds one ranked expert in each layer. The card's copies lead the
+/// RAM ranking, peer homes follow them. Exclusive main and extra homes have no copies.
+inline int ram_rank(int column, int main, int peer, int extra, int copies) {
+    if (main) return main + peer + extra + column;
+    return column < copies ? column : peer + column;
+}
+
+struct PackedRam {
+    int columns = 0;
+    uint64_t bytes = 0;
+    uint64_t file_bytes = 0;
+};
+
+/// Count a whole column only when it fits. The first column also pays for the
+/// swap spare of each fixed-stride layer (variable layers exchange equal sizes).
+template<class ColumnBytes>
+inline PackedRam pack_ram(int columns, int limit, uint64_t room, uint64_t spares, ColumnBytes column_bytes) {
+    PackedRam r;
+    for (int i = 0; i < columns; ++i) {
+        const uint64_t bytes = column_bytes(i);
+        if (i == r.columns && i < limit && spares <= room && bytes <= room - spares) {
+            ++r.columns;
+            r.bytes += bytes + spares;
+            room -= bytes + spares;
+            spares = 0;
+        } else {
+            r.file_bytes += bytes;
+        }
+    }
+    return r;
 }
 
 /// Several second cards: card c holds the second-card homes of layers [lo[c], hi[c]) and of no other layer, so each layer
@@ -409,12 +469,13 @@ inline int64_t reclaim_slots(uint64_t free_bytes, uint64_t room, uint64_t floor,
     return whole == lent ? lent : slots_beside(free_bytes, room + floor, one_each, lent);
 }
 
-/// The pinned expert of a layer to give up: the least recently used one not in `busy[0..n_busy)`; ties to the lowest id.
+/// Give up the least recently used pinned expert that passes `fits` and is outside `busy[0..n_busy)`. Ties go to the lowest id.
 /// `idx[e] >= 0` marks pinned experts, `stamp[e]` the last use. Returns -1 when none qualifies.
-inline int pick_victim(const int32_t* idx, const uint64_t* stamp, int n_expert, const int* busy, int n_busy) {
+template<class Fits>
+inline int pick_fitting_victim(const int32_t* idx, const uint64_t* stamp, int n_expert, const int* busy, int n_busy, Fits fits) {
     int best = -1;
     for (int e = 0; e < n_expert; ++e) {
-        if (idx[e] < 0) continue;
+        if (idx[e] < 0 || !fits(e)) continue;
         bool skip = false;
         for (int i = 0; i < n_busy; ++i) skip = skip || busy[i] == e;
         if (skip) continue;

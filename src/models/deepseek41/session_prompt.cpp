@@ -3,6 +3,10 @@
 
 namespace basalt::models::deepseek41 {
 
+// A long read can allocate lazy library buffers beyond the planner's tensor
+// sizes. Request this slack only while lending, not in the decode reserve.
+static constexpr uint64_t kPromptLendSlack = 256ull << 20;
+
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     for (const auto& ops : op_) if (ops) ops->route_prefill(true);
     if (!prefillp::may_resume(r.pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
@@ -316,13 +320,18 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         loanable = std::min(loanable, tiers[c] ? tiers[c]->loanable_bytes() : 0);
     }
     const bool slabs = tiers[0] && tiers[0]->malloc_slab_backed();
+    const bool compact = nc_ == 1 && tiers[0] && tiers[0]->segmented_homes();
+    const bool on_demand = slabs || compact;
     const bool beside = short_prompt_;
+    // No standing short-prompt workspace in the compact arena. Close it and
+    // restore borrowed experts on all exits, including a fallback to decode.
+    if (compact) short_prompt_ = false;
     const uint64_t margin = std::max(beside ? prefillp::kShortMargin : prefillp::kMargin, floor_b);
     // a short read keeps its reusable 1024-token workspace when the tiers leave room for it; when they do not,
     // plan for its own size: the chunk this prompt needs may be smaller and still fit beside them, so the run
     // reads it without lending the VRAM expert tier
-    int plan_t = beside && !slabs ? prefillp::kShortChunk : tokens;   // the token count the standing plan was made for
-    prefillp::Fit fit = prefillp::plan_chunk(d, slabs ? free_b + loanable : free_b, margin, plan_t,
+    int plan_t = beside && !on_demand ? prefillp::kShortChunk : tokens;
+    prefillp::Fit fit = prefillp::plan_chunk(d, on_demand ? free_b + loanable : free_b, margin, plan_t,
                                            m_.tiers().prefill_chunk, prefillp::kMinChunk, slabs);
     if (beside && !fit.chunk && tokens < plan_t) {
         plan_t = tokens;
@@ -334,7 +343,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
     }
     for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap = prefillp::next_chunk(cap, slabs)) {
         std::string e;
-        if (slabs) {
+        if (on_demand) {
             const uint64_t need = prefillp::chunk_bytes(d, cap, plan_t) + margin;
             bool fits = true;
             for (int c = 0; c < nc_; ++c) {
@@ -342,7 +351,15 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
                 uint64_t free = 0;
                 if (core::device_memory(m_.card_device(c), free, total_b, e) && free >= need) continue;
                 auto* tier = tiers[c];
-                if (!tier || !tier->lend(need > tier->free_floor() ? need - tier->free_floor() : 0)) fits = false;
+                if (!tier) { fits = false; continue; }
+                // A segmented loan can be made only once before grow(). Keep the same
+                // allowance as prefill_lend_bytes for large chunks, but let a smaller
+                // loan through if RAM is tight and the actual buffers can still fit.
+                const uint64_t target = compact && !beside
+                    ? std::min(need + kPromptLendSlack, free + tier->loanable_bytes()) : need;
+                if (!tier->lend(target > tier->free_floor() ? target - tier->free_floor() : 0) &&
+                    !(target > need && core::device_memory(m_.card_device(c), free, total_b, e) && free >= need))
+                    fits = false;
             }
             if (!fits) continue;
         }
@@ -365,7 +382,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         }
         prefill_.reset();
         if (!e.empty()) err = e;
-        if (slabs && cap > prefillp::kMinChunk && !err.empty())
+        if (on_demand && cap > prefillp::kMinChunk && !err.empty())
             basalt::log::info("basalt deepseek41", "prompt workspace: trying a smaller chunk after %d tokens did not fit (%s)",
                               cap, err.c_str());
     }
@@ -377,7 +394,7 @@ uint64_t Session::prefill_lend_bytes(int tokens) const {
     const prefillp::Dims d = m_.prompt_dims();
     int c = m_.tiers().prefill_chunk;
     while (c / 2 >= tokens && c / 2 >= prefillp::kMinChunk) c /= 2;
-    return prefillp::chunk_bytes(d, c, tokens) + prefillp::kMargin + (256ull << 20);
+    return prefillp::chunk_bytes(d, c, tokens) + prefillp::kMargin + kPromptLendSlack;
 }
 
 // Both cards' tiers, and both cards' caches: a split run asks each card for its own layers.
@@ -388,7 +405,7 @@ void Session::lend_tiers(uint64_t need_bytes) {
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         if (core::ExpertTier* t = op_[(size_t) c]->expert_tier(te)) {
-            if (need_bytes > 0 && t->partial_lend() && t->lend(need_bytes)) continue;
+            if (need_bytes > 0 && (t->partial_lend() || t->segmented_homes()) && t->lend(need_bytes)) continue;
             t->lend_all();
         }
     }
@@ -431,11 +448,16 @@ void Session::open_prompt_path(int n_tokens) {
     // the tiers open at their normal size before anything else takes the cards; the workspaces size to what is left
     core::ExpertTier* t = ops_->expert_tier(e);
     if (!t || prefill_) return;
-    short_prompt_ = n_tokens <= prefillp::kShortPrompt;   // its workspaces fit beside the copies
-    if (short_prompt_) return;
+    short_prompt_ = n_tokens <= prefillp::kShortPrompt;
+    // For a segmented compact tier, make_prefill_fit lends only the deficit
+    // of the chosen chunk, after the KV pool has grown.
+    if (short_prompt_ || (nc_ == 1 && t->segmented_homes())) return;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
-        if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e)) tc->shrink();
+        if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e)) {
+            if (tc->segmented_homes()) tc->lend(prefill_lend_bytes(n_tokens));
+            else tc->shrink();
+        }
     }
 }
 

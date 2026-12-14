@@ -152,16 +152,41 @@ bool ExpertTier::return_peer_workspace(std::string& err) {
     return true;
 }
 
-bool ExpertTier::park_main_cache(std::string& err) {
+bool ExpertTier::park_main_cache(std::string& err, uint64_t need) {
+    if (!parked_owners_.empty()) return true;   // another chunk of the same prompt
     const auto start = Clock::now();
     const int64_t nb = base_slots();
     std::vector<int32_t> owners(owner_.begin() + nb, owner_.end());
-    uint64_t bytes = 0;
-    for (size_t i = 0; i < owners.size(); ++i)
-        if (owners[i] >= 0) bytes += (blob_bytes_at((int) (i / ext_per_layer_), owners[i]) + 255) & ~uint64_t{255};
     platform::HostMemory hm;
-    if (!platform::host_available_memory(hm) ||
-        ram_padded(bytes) > ram_tier_room(hm.available, platform::ram_reserve(), true)) {
+    const uint64_t room = platform::host_available_memory(hm)
+                            ? ram_tier_room(hm.pinnable, platform::ram_reserve(), true) : 0;
+    const auto parked_size = [&](size_t i) -> uint64_t {
+        return owners[i] < 0 ? 0 : (blob_bytes_at((int) (i / ext_per_layer_), owners[i]) + 255) & ~uint64_t{255};
+    };
+    uint64_t bytes = 0;
+    int64_t keep = 0;
+    if (segmented_homes()) {
+        // A segment boundary can bisect a slot. Back up the whole straddling
+        // expert before unmapping, and keep only complete slots addressable.
+        const int64_t mapped = ext_.mapped_bytes();
+        keep = mapped;
+        size_t first = owners.size();
+        while (keep > 0 && (uint64_t) (mapped - keep) < need) {
+            const int64_t next = ext_.seg_start_below(keep);
+            if (next < 0) break;
+            const size_t slots = (size_t) ext_.slots_after_shrink(next);
+            uint64_t more = 0;
+            for (size_t i = slots; i < first; ++i) more += parked_size(i);
+            if (ram_padded(bytes + more) > room) break;
+            bytes += more;
+            keep = next;
+            first = slots;
+        }
+        std::fill_n(owners.begin(), first, -1);
+    } else {
+        for (size_t i = 0; i < owners.size(); ++i) bytes += parked_size(i);
+    }
+    if (!bytes || ram_padded(bytes) > room) {
         err = "not enough RAM above the reserve to hold the loaned main-GPU experts";
         return false;
     }
@@ -175,7 +200,20 @@ bool ExpertTier::park_main_cache(std::string& err) {
         return false;
     }
     const auto pin_at = Clock::now();
-    parked_main_pin_ = core::pin_ram(parked_main_cache_, {}, false);
+    RamPinChunks chunks{s_.pin_chunk_bytes, {}};
+    if (chunks.limit && parked_main_cache_.capacity() > chunks.limit) {
+        uint64_t at = 0;
+        for (size_t i = 0; i < owners.size(); ++i) {
+            if (owners[i] < 0) continue;
+            chunks.starts.push_back(at);
+            at += parked_size(i);
+        }
+    }
+    parked_main_pin_ = core::pin_expert_ram(parked_main_cache_, chunks);
+    if (parked_main_pin_.registered_bytes < bytes)
+        basalt::log::warn(s_.area.c_str(), "loaned main experts: CUDA pinned %.1f of %.1f MiB (%s)",
+                          parked_main_pin_.registered_bytes / 1048576.0, parked_main_cache_.capacity() / 1048576.0,
+                          parked_main_pin_.refused.c_str());
     std::vector<uint8_t*> blobs(ram_idx_.size(), nullptr);
     uint64_t offset = 0;
     cudaError_t status = cudaSuccess;
@@ -200,6 +238,16 @@ bool ExpertTier::park_main_cache(std::string& err) {
     }
     parked_owners_ = std::move(owners);
     parked_blobs_ = std::move(blobs);
+    if (segmented_homes()) {
+        // Even on a partial unmap failure the RAM copy remains authoritative.
+        for (size_t i = 0; i < parked_owners_.size(); ++i) {
+            const int e = parked_owners_[i];
+            if (e < 0) continue;
+            res_[(i / ext_per_layer_) * n_expert_ + e] = -1;
+            owner_[(size_t) nb + i] = -1;
+        }
+        if (!ext_.shrink(keep, err)) return false;
+    }
     basalt::log::info(s_.area.c_str(), "loanable main expert weights copied from VRAM to %.2f GiB temporary RAM: "
                       "prepare %.1f ms, allocate %.1f ms, register %.1f ms, D2H %.1f ms, total %.1f ms (%.2f GiB CUDA-registered)",
                       (double) bytes / 1073741824.0, elapsed_ms(start, allocate_at), elapsed_ms(allocate_at, pin_at),
@@ -266,6 +314,7 @@ bool ExpertTier::shrink() {
             basalt::log::warn(s_.area.c_str(), "VRAM expert tier could not lend its extra slots: %s", err.c_str());
             return false;
         }
+        if (segmented_homes()) return true;
     }
     const int64_t nb = base_slots();
     if (!s_.exclusive_main_cache)
@@ -318,6 +367,26 @@ bool ExpertTier::reopen_base(int64_t n, std::string& err) {
     return true;
 }
 
+// Exclusive variable-width slots are opened in rank order and loaded directly into
+// their final addresses. They do not need the padding that a general LRU slot needs.
+uint64_t ExpertTier::home_bytes(int first, int count) const {
+    uint64_t bytes = core::ExpertCache::kReadPast;
+    for (int l = 0; l < n_layers_; ++l)
+        for (int r = first; r < first + count; ++r)
+            bytes += (blob_bytes_at(l, ranked(l, r)) + 255) & ~uint64_t{255};
+    return bytes;
+}
+
+int ExpertTier::fit_homes(int first, int limit, uint64_t free, uint64_t keep) const {
+    int lo = 0, hi = std::min(limit, n_expert_ - first);
+    while (lo < hi) {
+        const int mid = lo + (hi - lo + 1) / 2;
+        if (free > keep && home_bytes(first, mid) <= free - keep) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
+}
+
 bool ExpertTier::open_base(int64_t per_layer, std::string& err) {
     set_base(per_layer);
     const int64_t nb = base_slots();
@@ -334,7 +403,11 @@ bool ExpertTier::open_base(int64_t per_layer, std::string& err) {
     live_.clear();
     base_cap_.clear();
     bool any_tiered = false;
-    if (homes_.main == 0 && nb > 0) {
+    if (s_.keep_main_homes && homes_.main > 0 && any_per_expert() && nb > 0) {
+        any_tiered = true;
+        for (int l = 0; l < n_layers_; ++l)
+            for (int r = 0; r < base_n(l); ++r) base_cap_.push_back(blob_bytes_at(l, ranked(l, r)));
+    } else if (homes_.main == 0 && nb > 0) {
         std::vector<uint64_t> caps((size_t) nb, 0);
         std::vector<SlotClass> cls;
         struct SlotTag {
@@ -568,6 +641,14 @@ bool ExpertTier::lend(uint64_t bytes) {
     if (!core::device_memory(-1, free_b, total_b, why)) return false;
     if (free_b >= bytes + free_floor_) return true;
     const uint64_t miss = bytes + free_floor_ - free_b;
+    if (segmented_homes()) {
+        settle();
+        if (!park_main_cache(why, miss)) {
+            basalt::log::warn(s_.area.c_str(), "main expert loan: %s", why.c_str());
+            return false;
+        }
+        return core::device_memory(-1, free_b, total_b, why) && free_b >= bytes + free_floor_;
+    }
     const uint64_t beside = ext_per_layer_ ? (uint64_t) ext_.bytes() : 0;
     if (!partial_lend()) {
         if (miss > beside) return false;
@@ -693,11 +774,15 @@ bool ExpertTier::plan_ext(std::string& err) {
         const int64_t uniform_ext = core::policy::grow_slots(free_b + floor_credit_, reserve_ + modules_, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
         const int64_t limit = cap_per_layer_ >= 0 && cap_per_layer_ < n_expert_ ? cap_per_layer_ : n_expert_;
         const int64_t max_ext = std::max<int64_t>(0, limit - per_layer_);
-        ext_n_ = any_per_expert()
-            ? std::max(uniform_ext, fit_tiered_ext_slots(free_b + floor_credit_, reserve_ + modules_, free_floor_, max_ext))
-            : uniform_ext;
+        if (compact_homes())
+            ext_n_ = fit_homes(homes_.main + homes_.peer, (int) max_ext, free_b + floor_credit_, reserve_ + modules_ + free_floor_);
+        else
+            ext_n_ = any_per_expert()
+                ? std::max(uniform_ext, fit_tiered_ext_slots(free_b + floor_credit_, reserve_ + modules_, free_floor_, max_ext))
+                : uniform_ext;
     }
-    if (s_.exclusive_main_cache) ext_n_ = std::min<int64_t>(ext_n_, std::max(0, n_expert_ - homes_.peer - homes_.main));
+    if (s_.keep_main_homes && homes_.main > 0)
+        ext_n_ = std::min<int64_t>(ext_n_, n_expert_ - homes_.peer - homes_.main);
     if (!core::policy::holds_exact(exact_per_layer_, per_layer_, ext_n_)) {
         err = core::exact_slots_refusal(s_.expert_cache, per_layer_ + ext_n_, " per layer", free_b,
                                         s_.vram_reserve_mib);
@@ -745,6 +830,8 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
         const int64_t limit = cap_per_layer_ >= 0 && cap_per_layer_ < n_expert_ ? cap_per_layer_ : n_expert_;
         const int64_t max_ext = std::max<int64_t>(0, limit - per_layer_);
         ext_n_ = any_per_expert() ? std::max(uniform_ext, fit_tiered_ext_slots(free_b, room, free_floor_, max_ext)) : uniform_ext;
+        if (s_.keep_main_homes && homes_.main > 0)
+            ext_n_ = std::min<int64_t>(ext_n_, n_expert_ - homes_.peer - homes_.main);
     }
     grow();
     open_fetch_scratch(/*after_reclaim=*/token_ > 0);
@@ -753,30 +840,44 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
 
 bool ExpertTier::open_ext(int64_t n, std::string& err) {
     std::vector<int64_t> slot_bytes;
+    const bool packed = compact_homes();
     for (int l = 0; l < n_layers_; ++l)
-        for (int64_t s = 0; s < n; ++s) slot_bytes.push_back((int64_t) s_.layers[(size_t) l].blob_bytes);
+        for (int r = 0; r < n; ++r)
+            slot_bytes.push_back((int64_t) (packed ? blob_bytes_at(l, ranked(l, homes_.main + homes_.peer + r))
+                                                   : s_.layers[(size_t) l].blob_bytes));
+    if (packed && s_.lend_segment && core::vmm::supported()) ext_.set_segment_bytes((int64_t) s_.lend_segment);
     if (!ext_.open_sized(slot_bytes, n_layers_, n_expert_, err)) return false;
+    if (packed) ext_cap_.assign(slot_bytes.begin(), slot_bytes.end());
     ext_per_layer_ = n;
     return true;
 }
 
 void ExpertTier::grow() {
-    if (ext_per_layer_ > 0 || ext_n_ < 1 || per_layer_ >= n_expert_ || !cache_.valid()) return;
+    if ((ext_per_layer_ > 0 && !segmented_homes()) || ext_n_ < 1 || per_layer_ >= n_expert_ || !cache_.valid()) return;
     const int64_t n = ext_n_;
     if (s_.exclusive_main_cache) {
         if (parked_owners_.empty()) return;
         uint64_t free_b = 0, total_b = 0;
         std::string err;
-        if (!core::device_memory(-1, free_b, total_b, err) || free_b < (uint64_t) n * one_each_ + reserve_ + free_floor_) return;
+        const bool segmented = segmented_homes();
+        const uint64_t need = segmented ? (uint64_t) std::max<int64_t>(0, ext_.full_bytes() - ext_.mapped_bytes())
+                              : compact_homes() ? home_bytes(homes_.main + homes_.peer, (int) n) : (uint64_t) n * one_each_;
+        const uint64_t keep = free_floor_ + (compact_homes() ? std::min<uint64_t>(reserve_, 128ull << 20) : reserve_);
+        if (!core::device_memory(-1, free_b, total_b, err) || free_b < need + keep) return;
         const auto open_at = Clock::now();
-        if (!open_ext(n, err)) return;
+        if (segmented ? !ext_.grow(INT64_MAX, err) : !open_ext(n, err)) {
+            basalt::log::warn(s_.area.c_str(), "loanable expert arena could not reopen: %s", err.c_str());
+            return;
+        }
         owner_.resize((size_t) slot_total(), -1);
         busy_.resize((size_t) slot_total(), 0);
         if (!return_main_cache(elapsed_ms(open_at, Clock::now()), err)) {
-            ext_.close();
-            ext_per_layer_ = 0;
-            owner_.resize((size_t) base_slots());
-            busy_.resize((size_t) base_slots());
+            if (!segmented) {
+                ext_.close();
+                ext_per_layer_ = 0;
+                owner_.resize((size_t) base_slots());
+                busy_.resize((size_t) base_slots());
+            }
             basalt::log::warn(s_.area.c_str(), "loanable main expert weights stayed in RAM: %s", err.c_str());
         }
         return;
@@ -834,8 +935,12 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             for (int j = 0; j < i; ++j) reading[i] = reading[i] || (reading[j] && ids[j] == e);
             continue;
         }
-        const int v = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k);
+        const uint64_t need = blob_bytes_at(layer, e);
+        const bool packed = ram_compact_[(size_t) layer] != 0;
+        const int v = core::policy::pick_fitting_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k,
+            [&](int candidate) { return !packed || blob_bytes_at(layer, candidate) == need; });
         if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
+        if (packed) std::swap(ram_compact_ptr_[base + e], ram_compact_ptr_[base + v]);
         ram_idx_[base + e] = ram_idx_[base + v];
         ram_idx_[base + v] = -1;
         blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e),
@@ -862,8 +967,10 @@ uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
         closed += tiered_copies ? (tiered_base_bytes(planned_per_layer_) - tiered_base_bytes(per_layer_))
                                 : (uint64_t) (planned_per_layer_ - per_layer_) * one_each_;
     }
-    if (ext_per_layer_ == 0 && ext_n_ > 0)
-        closed += any_per_expert() ? tiered_ext_bytes(ext_n_) : (uint64_t) ext_n_ * one_each_;
+    if (ext_.segmented()) closed += std::max<int64_t>(0, ext_.full_bytes() - ext_.mapped_bytes());
+    else if (ext_per_layer_ == 0 && ext_n_ > 0)
+        closed += compact_homes() ? home_bytes(homes_.main + homes_.peer, (int) ext_n_)
+                                  : any_per_expert() ? tiered_ext_bytes(ext_n_) : (uint64_t) ext_n_ * one_each_;
     if (closed == 0) return 0;
     return closed + free_floor_ > free_bytes ? closed + free_floor_ - free_bytes : 0;
 }
@@ -871,6 +978,9 @@ uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
 void ExpertTier::set_free_floor(int64_t mib) { free_floor_ = mib < 0 ? start_floor_ : (uint64_t) mib << 20; }
 
 void ExpertTier::report(const char* tag) const {
+    if (packed_spares_.size())
+        basalt::log::info(s_.area.c_str(), "compact expert swaps %s: main %llu, peer %llu completed", tag,
+                          (unsigned long long) packed_main_swaps_, (unsigned long long) packed_peer_swaps_);
     if (profile_peer_exchange_)
         basalt::log::info(s_.area.c_str(), "peer exchange %s: count=%llu d2h_submit_ms=%.3f h2d_submit_ms=%.3f",
                           tag, (unsigned long long) peer_exchanges_, peer_read_ns_ / 1e6, peer_write_ns_ / 1e6);

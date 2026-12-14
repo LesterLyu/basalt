@@ -129,6 +129,7 @@
 "  --ds-main-promote-misses N  DeepSeek misses needed to promote an expert to the main GPU.\n"
 "  --ds-keep-main-expert-homes  Keep the main GPU expert homes across prompt reads.\n"
 "  --ds-no-expert-ram-mirrors  Give the main GPU exclusive expert homes, including in its loanable tier.\n"
+"  --ds-pin-chunk-mib N Maximum MiB per registration of DeepSeek expert RAM on Windows (0 uses whole spans).\n"
 "  --prefill-chunk N    Limit the DeepSeek prefill chunk; a smaller chunk is used if memory is tight.\n"
 "  --diag-memory        Report device memory changes during engine initialization and graph creation.\n"
 "  --diag-tier-timing   Report timings for the DeepSeek expert transfer paths.\n"

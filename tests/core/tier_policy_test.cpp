@@ -19,6 +19,50 @@ static int g_fail = 0;
     } while (0)
 
 int main() {
+    // Same-width slots rotate only after the writes have completed.
+    {
+        PackedSwapPool pool;
+        uint8_t buf[16] = {};
+        pool.add(2, buf);
+        pool.add(4, buf + 2);
+        pool.add(2, buf + 6);
+        const int a = pool.take(2), b = pool.take(2), c = pool.take(4);
+        CHECK(a >= 0 && b >= 0 && a != b && c >= 0);
+        CHECK(pool.take(2) < 0 && pool.take(1) < 0);
+        uint8_t* ram = buf + 8;
+        uint8_t* gpu = nullptr;
+        *pool.destination(b) = 17;
+        pool.finish(b, ram, gpu);
+        CHECK(!ram && gpu == buf + 6 && *gpu == 17);
+        // Reuse the former input as staging; neither still-pending exchange can alias it.
+        for (int i = 0; i < 100; ++i) {
+            const int next = pool.take(2);
+            CHECK(next == b && pool.destination(next) != gpu);
+            CHECK(pool.destination(next) != pool.destination(a) && pool.destination(next) != pool.destination(c));
+            *pool.destination(next) = (uint8_t) i;
+            pool.finish(next, gpu, ram);
+            CHECK(!gpu && ram && *ram == i);
+            std::swap(gpu, ram);
+        }
+    }
+    // Neither main nor peer nor loanable GPU homes consume RAM slots.
+    CHECK(ram_rank(0, 5, 2, 3, 0) == 10);
+    CHECK(ram_rank(1, 0, 2, 0, 2) == 1);
+    CHECK(ram_rank(2, 0, 2, 0, 2) == 4);
+    const uint64_t widths[] = {4, 9, 3, 2};
+    const auto col = [&](int i) { return widths[i]; };
+    const auto partial = pack_ram(4, 4, 15, 2, col);
+    CHECK(partial.columns == 2 && partial.bytes == 15 && partial.file_bytes == 5);
+    CHECK(pack_ram(4, 4, 5, 2, col).columns == 0);
+    CHECK(pack_ram(4, 4, 18, 0, col).file_bytes == 0);
+    CHECK(pack_ram(4, 2, 18, 0, col).bytes == 13);
+    CHECK(pack_ram(4, 4, 14, 2, col).bytes == 6);
+    const int32_t places[] = {0, 1, 2, -1};
+    const uint64_t recent[] = {0, 1, 2, 3};
+    const int active[] = {1};
+    CHECK(pick_fitting_victim(places, recent, 4, active, 1, [](int e) { return e != 0; }) == 2);
+    CHECK(pick_fitting_victim(places, recent, 4, active, 1, [](int e) { return e == 1; }) == -1);
+
     // admission window: only a repeat inside the window counts, the first miss never does
     CHECK(!repeat_miss(0, 100, kPromoteWindow));
     CHECK(repeat_miss(10 + 1, 10 + kPromoteWindow, kPromoteWindow));
@@ -254,11 +298,12 @@ int main() {
     // victim choice: least recently used pinned expert, ties to the lowest id, unpinned and busy ones skipped
     int32_t idx[6] = {0, -1, 2, 3, -1, 5};
     uint64_t st[6] = {50, 1, 20, 20, 0, 90};
-    CHECK(pick_victim(idx, st, 6, nullptr, 0) == 2);
+    const auto any_fit = [](int) { return true; };
+    CHECK(pick_fitting_victim(idx, st, 6, nullptr, 0, any_fit) == 2);
     int busy[1] = {2};
-    CHECK(pick_victim(idx, st, 6, busy, 1) == 3);
+    CHECK(pick_fitting_victim(idx, st, 6, busy, 1, any_fit) == 3);
     int32_t none[3] = {-1, -1, -1};
-    CHECK(pick_victim(none, st, 3, nullptr, 0) == -1);
+    CHECK(pick_fitting_victim(none, st, 3, nullptr, 0, any_fit) == -1);
 
     // swap-slot accounting on a model of one layer: a spare slot, a victim and a candidate per swap; the slot set
     // stays a permutation and exactly one expert changes sides each time
@@ -270,7 +315,7 @@ int main() {
     for (int step = 0; step < 50; ++step) {
         const int cand = cover + step % (n - cover);   // cycles through file-backed ids
         if (ri[(size_t) cand] >= 0) continue;
-        const int v = pick_victim(ri.data(), stamp.data(), n, nullptr, 0);
+        const int v = pick_fitting_victim(ri.data(), stamp.data(), n, nullptr, 0, any_fit);
         CHECK(v >= 0);
         const int32_t vs = ri[(size_t) v];
         ri[(size_t) cand] = spare;

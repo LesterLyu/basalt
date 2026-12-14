@@ -239,6 +239,9 @@ ds-keep-main-expert-homes.flag = {models = ["deepseek41"]}
 ds-keep-main-expert-homes.help = "Keep the main GPU expert homes across prompt reads."
 ds-no-expert-ram-mirrors.flag = {models = ["deepseek41"]}
 ds-no-expert-ram-mirrors.help = "Give the main GPU exclusive expert homes, including in its loanable tier."
+ds-pin-chunk-mib.flag = {value = "N", type = "int", default = 0, models = ["deepseek41"]}
+ds-pin-chunk-mib.help = "Maximum MiB per registration of DeepSeek expert RAM on Windows (0 uses whole spans)."
+ds-pin-chunk-mib.doc = {type = "integer", default = "0", text = "DeepSeek on Windows. Limit each CUDA registration of expert RAM to this many MiB. Zero uses whole spans. The total pin budget still applies."}
 prefill-chunk.flag = {value = "N", type = "int", default = 16384, models = ["deepseek41"]}
 prefill-chunk.help = "Limit the DeepSeek prefill chunk; a smaller chunk is used if memory is tight."
 diag-memory.flag = {}

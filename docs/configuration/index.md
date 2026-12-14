@@ -201,6 +201,7 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 | `draft-experts` | engine | DeepSeek: 32, 64, 96, 128, or 0; ERNIE-5.5-Flash: 0 to 128 | DeepSeek 32; ERNIE-5.5-Flash sized by the main card's free VRAM | DeepSeek and ERNIE-5.5-Flash. DeepSeek: experts each drafter stage keeps (`0` = all 128). ERNIE-5.5-Flash: hot drafter experts each stage caches on the main card (`0`: none; a larger value is 128; a negative one is the default). |
 | `ds-gpu-single-miss` | engine | boolean | false | DeepSeek only. When exactly one routed expert misses both GPUs and is in pinned RAM, try to fetch it for the main GPU. |
 | `ds-main-promote-misses` | engine | 2 or 3 | 3 | DeepSeek only. Recent misses within 64 tokens required to cache an expert on the main GPU. The second GPU still uses two. |
+| `ds-pin-chunk-mib` | engine | integer | 0 | DeepSeek on Windows. Limit each CUDA registration of expert RAM to this many MiB. Zero uses whole spans. The total pin budget still applies. |
 | `suffix-draft` | engine | tokens | 3 (`0` = the drafter only) | Every model but GLM. Prompt lookup: fill a window from an earlier repeat of at least N tokens. Its index takes host RAM by `max-context`: 64 MiB per slot at 262,144 tokens. |
 | `mtp-max-t` | engine | integer | 0 (= `spec`) | Flash-Next only. Caps the MTP's own windows. |
 | `mtp-window` | engine | cells | 32768 (`0` = all) | Qwen3.8-Flash-Next and Qwen4-35B-A3B. The MTP drafter attends to the last N cells. |

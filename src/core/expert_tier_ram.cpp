@@ -6,6 +6,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <algorithm>
 #include <array>
@@ -90,28 +91,28 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                     break;
             }
         }
+        if ((int) held.size() != cover_) {
+            err = "expert RAM layout disagrees with the planned number of homes";
+            return false;
+        }
         std::sort(held.begin(), held.end());
         for (size_t i = 0; i < held.size(); ++i) ram_idx_[(size_t) l * n_expert_ + held[i]] = (int32_t) i;
     }
     if (cover_ <= 0 && device_home.empty()) return true;
     ram_compact_.assign((size_t) n_layers_, 0);
     ram_compact_span_.assign((size_t) n_layers_, 0);
-    ram_compact_off_.assign((size_t) n_layers_ * n_expert_, 0);
+    ram_compact_ptr_.assign((size_t) n_layers_ * n_expert_, nullptr);
     if (cover_ > 0) {
         for (int l = 0; l < n_layers_; ++l) {
-            // When all RAM-homed experts of a v8 layer stay pinned in RAM with zero file spill,
-            // pack them contiguously at their exact sizes (0 spare needed, saving ~35-45% RAM).
-            // With homes_.main > 0, spare_[l] = -1 keeps GPU homes pinned while ext_ copies remain dynamic LRU.
-            if (has_per_expert(l) && homes_.file == 0) {
+            // Variable-width layers stay compact even when some weights remain in the file.
+            // File replacements inherit an equal-sized slot. GPU homes have no fixed-stride spare.
+            if (has_per_expert(l)) {
                 ram_compact_[(size_t) l] = 1;
                 spare_[(size_t) l] = -1;
                 uint64_t off = 0;
                 for (int e = 0; e < n_expert_; ++e) {
                     const size_t idx = (size_t) l * n_expert_ + (size_t) e;
-                    if (ram_idx_[idx] >= 0) {
-                        ram_compact_off_[idx] = off;
-                        off += blob_bytes_at(l, e);
-                    }
+                    if (ram_idx_[idx] >= 0) off += blob_bytes_at(l, e);
                 }
                 ram_compact_span_[(size_t) l] = off;
             } else {
@@ -148,6 +149,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     int main_device = 0;
     if (cudaGetDevice(&main_device) != cudaSuccess) main_device = 0;
     for (int l = 0; l < n_layers_; ++l) {
+        uint8_t* next = ram_[(size_t) l];
         for (int e = 0; e < n_expert_; ++e) {
             const size_t idx = (size_t) l * n_expert_ + (size_t) e;
             core::LoadItem it;
@@ -155,6 +157,10 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             it.off = blob_off_at(l, e);
             it.bytes = blob_bytes_at(l, e);
             if (ram_idx_[idx] >= 0) {
+                if (ram_compact_[(size_t) l]) {
+                    ram_compact_ptr_[idx] = next;
+                    next += it.bytes;
+                }
                 it.host = ram_ptr(l, e);
                 plan.add(it);
                 it.host = nullptr;
@@ -173,6 +179,55 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         }
     }
     return true;
+}
+
+uint64_t ExpertTier::packed_spare_sizes(std::vector<uint64_t>& sizes) const {
+    uint64_t total = 0;
+    for (int l = 0; l < n_layers_; ++l) {
+        if (!has_per_expert(l)) continue;
+        for (int e = 0; e < n_expert_; ++e) {
+            const uint64_t bytes = blob_bytes_at(l, e);
+            if (std::find(sizes.begin(), sizes.end(), bytes) != sizes.end()) continue;
+            sizes.push_back(bytes);
+            total += (bytes + 255) & ~uint64_t(255);
+        }
+    }
+    return total;
+}
+
+// Exact-width homes cannot use a maximum-stride spare per layer. Stage evictions in a bounded
+// shared pool instead. The incoming RAM place becomes the next spare only after both copies land.
+void ExpertTier::open_packed_spares() {
+    if (!s_.keep_main_homes || s_.diag_tier_frozen || !homes_.main) return;
+    std::vector<uint64_t> sizes;
+    const uint64_t total = packed_spare_sizes(sizes);
+    if (!total) return;
+    platform::HostMemory hm;
+    const uint64_t room = platform::host_available_memory(hm)
+                              ? ram_tier_room(hm.pinnable, platform::ram_reserve(), true) : 0;
+    const uint64_t budget = std::min<uint64_t>(room, 256ull << 20);
+    int count = 2;
+    while (count && (ram_padded(total * count) > budget || !swap_ram_.allocate(total * count))) --count;
+    if (!count) {
+        basalt::log::warn(s_.area.c_str(), "no room for compact expert swaps; GPU homes stay fixed");
+        return;
+    }
+    RamPinChunks chunks{s_.pin_chunk_bytes, {}};
+    uint8_t* next = swap_ram_.data();
+    for (int i = 0; i < count; ++i)
+        for (uint64_t bytes : sizes) {
+            if (chunks.limit && swap_ram_.capacity() > chunks.limit) chunks.starts.push_back(next - swap_ram_.data());
+            packed_spares_.add(bytes, next);
+            next += (bytes + 255) & ~uint64_t(255);
+        }
+    swap_pin_ = core::pin_expert_ram(swap_ram_, chunks);
+    if (swap_pin_.registered_bytes < swap_ram_.bytes())
+        basalt::log::warn(s_.area.c_str(), "expert swap workspace: CUDA pinned %.1f of %.1f MiB (%s)",
+                          swap_pin_.registered_bytes / 1048576.0, swap_ram_.capacity() / 1048576.0, swap_pin_.refused.c_str());
+    for (int l = 0; l < n_layers_; ++l)
+        if (ram_compact_[(size_t) l]) spare_[(size_t) l] = 0;
+    basalt::log::info(s_.area.c_str(), "compact expert swaps: %d places across %d sizes, %.1f MiB",
+                      packed_spares_.size(), (int) sizes.size(), swap_ram_.capacity() / 1048576.0);
 }
 
 bool ExpertTier::attach(std::string& err) {
@@ -335,14 +390,54 @@ bool ExpertTier::land_ram(std::string& err) {
         uint64_t host_pinned = 0;
         for (const auto& a : ram_allocations_)
             if (a.allocation_pinned()) host_pinned += a.capacity();
-        ram_pins_ = core::pin_ram_spans(ram_allocations_, /*mapped=*/false);
+        std::vector<RamPinChunks> chunks;
+        if (platform::kBoundHostRegistration && s_.pin_chunk_bytes) {
+            chunks.resize(ram_allocations_.size());
+            for (int l = 0; l < n_layers_; ++l) {
+                const auto& span = ram_allocations_[(size_t) l];
+                if (span.allocation_pinned() || span.capacity() <= s_.pin_chunk_bytes) continue;
+                auto& plan = chunks[(size_t) l];
+                plan.limit = s_.pin_chunk_bytes;
+                if (ram_compact_[(size_t) l]) {
+                    for (int e = 0; e < n_expert_; ++e)
+                        if (pinned(l, e)) plan.starts.push_back(ram_ptr(l, e) - span.data());
+                } else {
+                    for (int i = 0; i <= cover_; ++i) plan.starts.push_back(i * s_.layers[(size_t) l].blob_bytes);
+                }
+            }
+        }
+        ram_pins_ = core::pin_ram_spans(ram_allocations_, /*mapped=*/false, chunks);
         if (host_pinned)
             basalt::log::info(s_.area.c_str(), "RAM expert tier: %.2f GiB CUDA-pinned through host VMM", host_pinned / 1073741824.0);
         int unpinned = 0;
-        for (const core::RamPin& p : ram_pins_) unpinned += p.registered_bytes == 0;
+        uint64_t registered = 0, capacity = 0;
+        int slices = 0;
+        const char* lock_note = "";
+        for (size_t l = 0; l < ram_pins_.size(); ++l) {
+            const auto& p = ram_pins_[l];
+            const auto& a = ram_allocations_[l];
+            registered += p.registered_bytes;
+            capacity += a.capacity();
+            slices += p.sliced ? p.slices : (p.registered_bytes && !p.allocation_backed ? 1 : 0);
+            if (p.registered_bytes >= a.bytes()) continue;
+            ++unpinned;
+            lock_note = p.lock_note.c_str();
+            if constexpr (platform::kBoundHostRegistration) {
+                const std::string reason = p.capped ? "pin budget remaining " + std::to_string(p.cap >> 20) + " MiB"
+                                                    : "CUDA registration failed: " + p.refused;
+                basalt::log::warn(s_.area.c_str(), "RAM expert tier: layer %d CUDA pinned %.1f of %.1f MiB (%s)",
+                                  (int) l + s_.profile_layer_lo, p.registered_bytes / 1048576.0, a.capacity() / 1048576.0,
+                                  reason.c_str());
+            }
+        }
+        if constexpr (platform::kBoundHostRegistration)
+            basalt::log::info(s_.area.c_str(), "RAM expert tier: CUDA pinned %.3f of %.3f GiB, %d registrations, chunk limit %llu MiB",
+                              registered / 1073741824.0, capacity / 1073741824.0, slices,
+                              (unsigned long long) (s_.pin_chunk_bytes >> 20));
         if (unpinned > 0)
             basalt::log::warn(s_.area.c_str(), "RAM expert tier: %d of %d layers not pinned, locked: %s", unpinned, n_layers_,
-                              ram_pins_[(size_t) n_layers_ - 1].lock_note.c_str());
+                              lock_note);
+        open_packed_spares();
         // Pinned past what the driver backs, the runtime stops answering on every card, and returning the pages does not
         // bring it back: the start ends here rather than at the first request.
         std::vector<int> cards{-1};   // the main card is the current one
@@ -475,8 +570,8 @@ int64_t ExpertTier::fit_tiered_slots(uint64_t free_b, uint64_t room_reserve, uin
     return lo;
 }
 
-// The ext_ arena's classes mirror plan_layer_classes, but over the experts beyond the permanently pinned homes_.main:
-// ext_ is the dynamic LRU cache for [rank_off, n_expert_), so its Hall condition counts only those ranks.
+// Size LRU copies from the widths that can actually occupy them. When exact-width GPU homes
+// trade with RAM, both sides keep their width histograms, including after peer exchanges.
 void ExpertTier::plan_ext_classes(int layer, int64_t N, std::vector<SlotClass>& out) const {
     out.clear();
     if (N <= 0) return;
@@ -485,7 +580,8 @@ void ExpertTier::plan_ext_classes(int layer, int64_t N, std::vector<SlotClass>& 
         out.push_back({max_b, N});
         return;
     }
-    const int64_t rank_off = (homes_.main > 0 && homes_.file == 0) ? homes_.main : 0;
+    const int64_t rank_off = s_.keep_main_homes && homes_.main > 0 ? homes_.main + homes_.peer
+                               : homes_.file == 0 ? homes_.main : 0;
     const int64_t avail = std::max<int64_t>(0, n_expert_ - rank_off);
     std::vector<uint64_t> szs;
     for (int64_t r = rank_off; r < n_expert_; ++r) {

@@ -172,6 +172,7 @@
     "ds-main-promote-misses": {"enum": ["2", "3"], "description": "DeepSeek only. Recent misses within 64 tokens required to cache an expert on the main GPU. The second GPU still uses two."},
     "ds-keep-main-expert-homes": {"type": "boolean", "description": "Keep the main GPU expert homes across prompt reads."},
     "ds-no-expert-ram-mirrors": {"type": "boolean", "description": "Give the main GPU exclusive expert homes, including in its loanable tier."},
+    "ds-pin-chunk-mib": {"type": ["string", "number"], "description": "DeepSeek on Windows. Limit each CUDA registration of expert RAM to this many MiB. Zero uses whole spans. The total pin budget still applies."},
     "prefill-chunk": {"type": ["string", "number"], "description": "Limit the DeepSeek prefill chunk; a smaller chunk is used if memory is tight."},
     "diag-memory": {"type": "boolean", "description": "Report device memory changes during engine initialization and graph creation."},
     "diag-tier-timing": {"type": "boolean", "description": "Report timings for the DeepSeek expert transfer paths."},

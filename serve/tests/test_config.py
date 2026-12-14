@@ -373,6 +373,12 @@ class Precedence(unittest.TestCase):
         self.assertEqual(file_words, ["--spec", "7", "--max-context", "32768", "--kv", "int8"])
         self.assertEqual(cli_words, ["--spec", "5", "--kv", "fp16", "--resident-experts"])
 
+    def test_ds_pin_chunk_mib(self):
+        for opts, expected in (({}, []), ({"ds-pin-chunk-mib": 0}, ["--ds-pin-chunk-mib", "0"]),
+                               ({"ds-pin-chunk-mib": 3072}, ["--ds-pin-chunk-mib", "3072"])):
+            _, _, file_words, _ = parse([], {"engine": opts})
+            self.assertEqual(file_words, expected)
+
     def test_route_tail_skip_config_words(self):
         # the optional-value flag: a number is its value, true is the bare flag, false leaves it off
         for value, words in ((7, ["--route-tail-skip", "7"]), (True, ["--route-tail-skip"]), (False, [])):

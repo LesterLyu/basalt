@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -559,6 +560,236 @@ int main() {
                 std::printf("expert_tier_test: v8 compact RAM beside GPU homes ok (ram_bytes=%llu == expected=%llu)\n",
                             (unsigned long long) tier.ram_bytes(), (unsigned long long) expected_cold_bytes);
             }
+            // Compact RAM with genuine file spill: exercise many evictions, including
+            // two widths in the same layer. No slot may overwrite its neighbour.
+            {
+                auto sp = spec;
+                sp.diag_tier_ram = 8;
+                sp.resident_budget = 0;
+                auto partial_ptr = std::make_unique<core::ExpertTier>(sp);
+                auto& partial = *partial_ptr;
+                core::LoadPlan load;
+                core::Loader reader;
+                const bool ready = partial.open(reserve, h_rows, load, err) && reader.run(load, err) && partial.attach(err);
+                CHECK(ready);
+                if (ready) {
+                    CHECK(partial.ram_bytes() == kV8Layers * (4 * L_hi.bytes + 4 * L_lo.bytes));
+                    CHECK(partial.spill().bytes == kV8Layers * (kExperts - 20) * L_lo.bytes);
+                    for (int step = 0; step < 32; ++step) {
+                        partial.begin_token(1);
+                        for (int l = 0; l < kV8Layers; ++l) {
+                            const auto& ly = v8_layers[(size_t) l];
+                            const int32_t ids[] = {12, 16 + step, 18, 19};
+                            core::ExpertTier::Lookup lk;
+                            CHECK(partial.lookup(l, ids, 4, lk, err));
+                            CHECK(partial.await_reads(err));
+                            for (int i = 0; i < 4; ++i) {
+                                const auto e = (size_t) ids[i];
+                                const auto* want = v8_data.data() + ly.offset + ly.expert_offset[e];
+                                CHECK(lk.host[i] && std::memcmp(lk.host[i], want, ly.expert_bytes[e]) == 0);
+                            }
+                        }
+                    }
+                }
+            }
+            // Exact-fit RAM after subtracting both fixed and loanable exclusive homes.
+            {
+                auto sp = spec;
+                sp.keep_main_homes = sp.exclusive_main_cache = true;
+                sp.diag_tier_vram = 28;
+                sp.gpu_single_miss = true;
+                sp.main_promote_misses = 3;
+                sp.resident_budget = kV8Layers * (kExperts - 28) * L_lo.bytes;
+                sp.lend_segment = 2ull << 20;
+                sp.vram_reserve_mib = 0;
+                size_t avail = 0, total = 0;
+                CHECK(core::gpu_mem_info(&avail, &total) == cudaSuccess);
+                auto limits = reserve;
+                limits.homes = avail - kV8Layers * 12 * L_hi.bytes - (2ull << 20);
+                if (core::vmm::supported()) {
+                    // A standing prompt workspace would leave no room for the extension.
+                    // Segmented homes must still reach the decode cap, then lend on demand.
+                    limits.beside_homes = limits.homes;
+                    limits.copies = 64ull << 20;
+                    limits.modules = 16ull << 20;
+                }
+                auto exclusive_ptr = std::make_unique<core::ExpertTier>(sp);
+                auto& exclusive = *exclusive_ptr;
+                core::LoadPlan load;
+                core::Loader reader;
+                const bool ready = exclusive.open(limits, h_rows, load, err) && reader.run(load, err) && exclusive.attach(err);
+                CHECK(ready);
+                if (!ready) std::fprintf(stderr, "v8 exclusive: %s\n", err.c_str());
+                if (ready) {
+                    CHECK(exclusive.spill().experts == 0);
+                    CHECK(exclusive.ram_bytes() == sp.resident_budget);
+                    const auto full = exclusive.slots();
+                    CHECK(full == 28 * kV8Layers);
+                    std::vector<uint8_t> back(L_hi.bytes);
+                    auto verify_homes = [&] {
+                        for (int l = 0; l < kV8Layers; ++l) {
+                            const auto& ly = v8_layers[(size_t) l];
+                            for (int e = 0; e < kExperts; ++e) {
+                                const auto* want = v8_data.data() + ly.offset + ly.expert_offset[e];
+                                const size_t len = ly.expert_bytes[e];
+                                const auto v = exclusive.locate(l, e);
+                                if (v.dev) {
+                                    CHECK(!exclusive.host_blob(l, e));
+                                    CHECK(cudaMemcpy(back.data(), v.dev, len, cudaMemcpyDeviceToHost) == cudaSuccess);
+                                    CHECK(std::memcmp(back.data(), want, len) == 0);
+                                } else CHECK(v.pinned && std::memcmp(v.pinned, want, len) == 0);
+                            }
+                        }
+                    };
+                    verify_homes();
+                    const auto promote_hot = [&](int e) {
+                        // More layers than shared spares. Each must eventually get a turn, including
+                        // when every miss is temporarily computed from a fetch scratch slot.
+                        for (int pass = 0; pass < kV8Layers + 3; ++pass) {
+                            exclusive.begin_token(1);
+                            for (int l = 0; l < kV8Layers; ++l) {
+                                const int32_t ids[] = {e};
+                                core::ExpertTier::Lookup lk;
+                                CHECK(exclusive.lookup(l, ids, 1, lk, err));
+                                if (exclusive.fetch(l, lk) > 0) {
+                                    exclusive.await_fetch(nullptr);
+                                    exclusive.release_fetch(nullptr);
+                                }
+                                exclusive.promote(l, lk);
+                                exclusive.mark_gap(nullptr);
+                                exclusive.pump(-1, 4);
+                            }
+                        }
+                        exclusive.settle();
+                        for (int l = 0; l < kV8Layers; ++l) {
+                            CHECK(exclusive.locate(l, e).dev);
+                            CHECK(!exclusive.host_blob(l, e));
+                        }
+                        CHECK(exclusive.ram_bytes() == sp.resident_budget);
+                        verify_homes();
+                    };
+                    promote_hot(28);
+                    for (int pass = 0; pass < 2; ++pass) {
+                        CHECK(core::gpu_mem_info(&avail, &total) == cudaSuccess);
+                        CHECK(exclusive.lend(avail / 2));
+                        CHECK(exclusive.slots() == full);
+                        CHECK(exclusive.lend(avail + (4ull << 20)));
+                        CHECK(exclusive.slots() < full);
+                        if (exclusive.segmented_homes()) CHECK(exclusive.slots() > 12 * kV8Layers);
+                        verify_homes();
+                        CHECK(exclusive.reclaim(err));
+                        exclusive.grow();
+                        CHECK(exclusive.slots() == full);
+                        verify_homes();
+                        promote_hot(29 + pass);
+                    }
+                }
+            }
+            // Keep only the base homes. Even with all the other experts mirrored in RAM,
+            // the base can trade an exact-width place while the LRU copies are lent out.
+            {
+                auto sp = spec;
+                sp.keep_main_homes = true;
+                sp.diag_tier_vram = 30;
+                sp.resident_budget = 0;
+                sp.vram_reserve_mib = 0;
+                size_t avail = 0, total = 0;
+                CHECK(core::gpu_mem_info(&avail, &total) == cudaSuccess);
+                auto limits = reserve;
+                limits.homes = avail - kV8Layers * 20 * L_hi.bytes - (1ull << 20);
+                auto mixed_ptr = std::make_unique<core::ExpertTier>(sp);
+                auto& mixed = *mixed_ptr;
+                core::LoadPlan load;
+                core::Loader reader;
+                const bool ready = mixed.open(limits, h_rows, load, err) && reader.run(load, err) && mixed.attach(err);
+                CHECK(ready);
+                if (!ready) std::fprintf(stderr, "v8 mixed: %s\n", err.c_str());
+                if (ready) {
+                    CHECK(mixed.spill().experts == 0 && mixed.slots() == 30 * kV8Layers);
+                    const auto bytes = mixed.ram_bytes();
+                    CHECK(mixed.shrink());
+                    CHECK(mixed.slots() < 30 * kV8Layers && mixed.slots() > 20 * kV8Layers);
+                    const int32_t id[] = {40};
+                    for (int t = 0; t < 4; ++t) {
+                        mixed.begin_token(1);
+                        core::ExpertTier::Lookup lk;
+                        CHECK(mixed.lookup(0, id, 1, lk, err));
+                        mixed.promote(0, lk);
+                    }
+                    mixed.settle();
+                    CHECK(mixed.locate(0, 40).dev && !mixed.host_blob(0, 40));
+                    mixed.grow();
+                    CHECK(mixed.slots() == 30 * kV8Layers && mixed.ram_bytes() == bytes);
+                    std::vector<uint8_t> back(L_hi.bytes);
+                    const auto& ly = v8_layers[0];
+                    int mirrored = 0;
+                    for (int e = 0; e < kExperts; ++e) {
+                        const auto* want = v8_data.data() + ly.offset + ly.expert_offset[e];
+                        const auto v = mixed.locate(0, e);
+                        const auto* host = mixed.host_blob(0, e);
+                        CHECK(v.dev || host);
+                        if (host) CHECK(std::memcmp(host, want, ly.expert_bytes[e]) == 0);
+                        if (v.dev) {
+                            if (host) ++mirrored;
+                            CHECK(cudaMemcpy(back.data(), v.dev, ly.expert_bytes[e], cudaMemcpyDeviceToHost) == cudaSuccess);
+                            CHECK(std::memcmp(back.data(), want, ly.expert_bytes[e]) == 0);
+                        }
+                    }
+                    CHECK(mirrored > 0 && mirrored < 10);
+                }
+            }
+            // Main has only wide homes. A hot narrow expert must move to the peer without
+            // overwriting its neighbour. Check every returned RAM place after repeated exchanges.
+            if (n_dev >= 2) {
+                auto sp = spec;
+                sp.keep_main_homes = sp.exclusive_main_cache = true;
+                sp.diag_tier_vram = 16;
+                sp.diag_tier_peer = 8;
+                sp.resident_budget = kV8Layers * (kExperts - 24) * L_lo.bytes;
+                sp.gpus.mode = program::GpuMode::Peer;
+                sp.gpus.cards.resize(2);
+                sp.gpus.cards[0].device = 0;
+                sp.gpus.cards[1].device = 1;
+                auto both_ptr = std::make_unique<core::ExpertTier>(sp);
+                auto& both = *both_ptr;
+                core::LoadPlan load;
+                core::Loader reader;
+                const bool ready = both.open(reserve, h_rows, load, err) && reader.run(load, err) && both.attach(err);
+                CHECK(ready);
+                if (!ready) std::fprintf(stderr, "v8 peer swap: %s\n", err.c_str());
+                if (ready) {
+                    CHECK(both.peer_homes() == 8 && both.spill().experts == 0);
+                    std::vector<uint8_t> back(L_hi.bytes);
+                    for (int hot : {24, 25, 26}) {
+                        for (int step = 0; step < 5; ++step) {
+                            both.begin_token(1);
+                            const int32_t ids[] = {hot, 16};
+                            core::ExpertTier::Lookup lk;
+                            CHECK(both.lookup(0, ids, 2, lk, err));
+                            both.promote(0, lk);
+                            both.mark_gap(nullptr);
+                            both.pump(-1, 4);
+                        }
+                        both.settle();
+                        CHECK(both.locate(0, hot).peer && both.locate(0, 16).peer);
+                        CHECK(both.ram_bytes() == sp.resident_budget);
+                        const auto& ly = v8_layers[0];
+                        for (int e = 0; e < kExperts; ++e) {
+                            const auto* want = v8_data.data() + ly.offset + ly.expert_offset[e];
+                            const auto sz = ly.expert_bytes[e];
+                            const auto v = both.locate(0, e);
+                            if (v.peer || v.dev) {
+                                CHECK(!both.host_blob(0, e));
+                                CHECK(cudaSetDevice(v.peer ? 1 : 0) == cudaSuccess);
+                                CHECK(cudaMemcpy(back.data(), v.peer ? v.peer : v.dev, sz, cudaMemcpyDeviceToHost) == cudaSuccess);
+                                CHECK(cudaSetDevice(0) == cudaSuccess);
+                                CHECK(std::memcmp(back.data(), want, sz) == 0);
+                            } else CHECK(v.pinned && std::memcmp(v.pinned, want, sz) == 0);
+                        }
+                    }
+                    std::printf("expert_tier_test: compact RAM swaps to peer and back ok\n");
+                }
+            }
             // v8 copies-only 2-class VRAM cache (small + big slots), byte-aware fetch_impl, and capacity-safe lend/reclaim
             {
                 core::ExpertTierSpec s2;
@@ -579,7 +810,8 @@ int main() {
                 s2.admit_margin = 2;
                 s2.victim_half_life = 64;
                 s2.lend_segment = 2ull << 20;
-                core::ExpertTier tier2(s2);
+                auto tier2_ptr = std::make_unique<core::ExpertTier>(s2);
+                auto& tier2 = *tier2_ptr;
                 core::LoadPlan plan2;
                 core::ExpertTier::Reserve res2;
                 bool ok2 = tier2.open(res2, h_rows, plan2, err);
@@ -744,7 +976,8 @@ int main() {
                     s3.layer_weights = {1.25f, 1.25f, 1.0f, 1.0f, 0.75f, 0.75f};
                     s3.victim_half_life = 64;
                     s3.lend_segment = 2ull << 20;
-                    core::ExpertTier tier3(s3);
+                    auto tier3_ptr = std::make_unique<core::ExpertTier>(s3);
+                    auto& tier3 = *tier3_ptr;
                     core::LoadPlan plan3;
                     core::ExpertTier::Reserve res3;
                     bool ok3 = tier3.open(res3, h_rows, plan3, err);
@@ -846,7 +1079,8 @@ int main() {
                                 sp.gpus.cards.resize(2);
                                 sp.gpus.cards[0].device = 0;
                                 sp.gpus.cards[1].device = 1;
-                                core::ExpertTier tp(sp);
+                                auto tp_ptr = std::make_unique<core::ExpertTier>(sp);
+                                auto& tp = *tp_ptr;
                                 core::LoadPlan pl;
                                 core::ExpertTier::Reserve rp;
                                 std::string perr;

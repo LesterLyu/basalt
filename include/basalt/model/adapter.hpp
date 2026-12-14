@@ -133,6 +133,7 @@ struct LoadRequest {
     bool keep_main_expert_homes = false;
     bool exclusive_main_cache = false;
     int main_promote_misses = 3;      ///< recent misses needed for a DeepSeek main-GPU expert slot
+    int pin_chunk_mib = 0;
 };
 
 struct DecodeRequest {

@@ -93,6 +93,7 @@ public:
         else if (row.id == model::Flag::diag_tier_timing) o.diag_tier_timing = true;
         else if (row.id == model::Flag::vision_gpu) o.vision_device = (int) value.number;
         else if (row.id == model::Flag::ds_main_promote_misses) o.main_promote_misses = value.text[0] - '0';
+        else if (row.id == model::Flag::ds_pin_chunk_mib) o.pin_chunk_mib = (int) value.number;
         else if (row.id == model::Flag::ds_keep_main_expert_homes) o.keep_main_expert_homes = true;
         else if (row.id == model::Flag::ds_no_expert_ram_mirrors) {
             o.keep_main_expert_homes = true;
@@ -104,6 +105,10 @@ public:
 
     // A context the pack refuses is refused with the flags, before anything loads; the memory check needs the card.
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
+        if (o.pin_chunk_mib < 0) {
+            basalt::log::error("basalt deepseek41", "--ds-pin-chunk-mib must be non-negative");
+            return 2;
+        }
         CacheFormat fmt = CacheFormat::Fp8;
         if (o.kv.empty()) o.kv = "fp8";
         if (!ctxp::cache_format(o.kv, fmt)) {

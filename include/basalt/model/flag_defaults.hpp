@@ -46,6 +46,7 @@ inline constexpr int64_t tail_role_token = -1;
 inline constexpr int64_t short_read = 64;
 inline constexpr int suffix_draft = 3;
 inline constexpr int spec = 0;
+inline constexpr int ds_pin_chunk_mib = 0;
 inline constexpr int prefill_chunk = 16384;
 inline constexpr int diag_tier_peer = -1;
 inline constexpr int draft_experts = 32;

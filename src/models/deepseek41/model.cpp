@@ -268,6 +268,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.exclusive_main_cache = tiers_.exclusive_main_cache;
     s.direct_peer_results = true;
     s.main_promote_misses = tiers_.main_promote_misses;
+    s.pin_chunk_bytes = (uint64_t) tiers_.pin_chunk_mib << 20;
     s.area = "basalt deepseek41";
     s.name = "deepseek41";
     s.n_layers = n;

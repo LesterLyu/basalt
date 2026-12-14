@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 5660c472503cbf13b90bfbefbbecae0b27d1bf63e0c2f03d7b4285f444568d9c
+// table sha256 36361ab6a9ecd82626de85c9a7d6ed45d7c9d3756abeb67192704d120ba04409
 // models sha256 27409313a9addd8fc6878fe9d43672ffdec8bb84d9696dfe6da0c7adc59bfab1
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -60,6 +60,7 @@ BASALT_FLAG(ds_gpu_single_miss, "--ds-gpu-single-miss", Switch, false, false, 0x
 BASALT_FLAG(ds_keep_main_expert_homes, "--ds-keep-main-expert-homes", Switch, false, false, 0x2, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(ds_main_promote_misses, "--ds-main-promote-misses", Choice, false, false, 0x2, 0x0, 0, "2|3", "--ds-main-promote-misses: expected 2 or 3", "basalt")
 BASALT_FLAG(ds_no_expert_ram_mirrors, "--ds-no-expert-ram-mirrors", Switch, false, false, 0x2, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(ds_pin_chunk_mib, "--ds-pin-chunk-mib", Int, false, false, 0x2, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(dump_final_r, "--dump-final-r", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(dump_mixed, "--dump-mixed", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(dump_residual, "--dump-residual", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
