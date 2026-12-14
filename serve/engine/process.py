@@ -73,7 +73,7 @@ from serve.engine.console import LINES as CONSOLE_LINES, ConsoleLines
 from serve.engine.flags import flag_value
 from serve.engine.errors import SETTINGS_REFUSED_EXIT, EngineDied, EngineSilent, EngineStartError, EngineStuck
 from serve.engine.slots import AdmissionQueue
-from serve.prompt import REPLY_KEY
+from serve.prompt import APPEND_HISTORY, REPLY_KEY
 from serve.util.loglevel import unstamp
 from serve.engine.progress import narrate_start, start_errors, start_failure_hint, start_last_line
 from serve.engine.process_lines import (AUTO_FLAGS, conversation_facts, engine_line, frame_pipes, info_facts,
@@ -859,6 +859,8 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         gp = gprompt_key(sampling.get(GPROMPT_KEY)) if gram else ""
         reply = sampling.get(REPLY_KEY)
         rk = f" reply={int(reply)}" if _number(reply) and int(reply) > 0 else ""   # the ids past it are the reply so far
+        if sampling.get(APPEND_HISTORY) and not rk:
+            keys += " append_history=1"
         sf_mode = sampling.get("script_filter")
         sfk = f" script_filter={sf_mode}" if sf_mode in ("off", "auto", "ban-cjk") else ""
         return keys + ProcessEngine.projection_key(sampling) + bias_key(sampling.get(BIAS_KEY)) \

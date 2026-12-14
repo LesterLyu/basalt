@@ -29,12 +29,18 @@ const Checkpoint* stopped_prompt_checkpoint(const std::vector<Checkpoint>& check
 /// with `at_last_token` (a session model, which reads that token apart) the checkpoint is before it; without, before the
 /// last turn token.
 inline int64_t turn_boundary(const std::vector<int64_t>& ids, int64_t end, int64_t resume, int64_t turn_token,
-                             int64_t reply_role, bool at_last_token) {
+                             int64_t reply_role, bool at_last_token, bool append_history = false) {
     int64_t at = -1;
     if (turn_token >= 0)
         for (int64_t i = end - 1; i > resume; --i)
             if (ids[(size_t) i] == turn_token) { at = i; break; }
     const bool opens_reply = at >= 0 && reply_role >= 0 && at + 1 < (int64_t) ids.size() && ids[(size_t) at + 1] == reply_role;
+    // An extended user turn replaces the generation header and can retokenize its final text.
+    // Keep a small tail outside the checkpoint. Restore still checks every saved token.
+    constexpr int64_t append_tail = 8;
+    if (append_history && at_last_token && reply_role < 0 && turn_token >= 0 &&
+        end - append_tail > resume && end - append_tail > at)
+        return end - append_tail;
     if (at_last_token && !opens_reply && end - 1 > resume) at = end - 1;
     return at;
 }

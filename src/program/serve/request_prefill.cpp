@@ -52,7 +52,8 @@ Flow Request::read_prompt() {
     // begins in them, and a checkpoint there would push out the turn boundary the next turn of the chat needs.
     const int64_t turn_end = req_reply > 0 && req_reply < n ? req_reply : n;
     turn_at = runtime_.o.prompt_cache > 0 ? turn_boundary(ids, turn_end, resume, runtime_.o.turn_token, runtime_.o.reply_role_token,
-                                                          turn_checkpoint_at_last_token())
+                                                          turn_checkpoint_at_last_token(),
+                                                          req_append_history && runtime_.req_imgs.empty() && req_reply <= 0)
                                           : -1;
     // (opt-in) a short turn of --tail-role-token's role right before the new assistant turn (the server's
     // trailing reasoning-effort turn) stays out of the checkpoint, so the next request - another effort, or the

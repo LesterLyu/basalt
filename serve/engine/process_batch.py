@@ -477,3 +477,7 @@ class EngineBatch:
                     with self.slot_cv:
                         self.slot_busy[slot] = False
                         self.slot_cv.notify_all()
+            # A short run can release its slot before any status poll observes its owner.
+            finished_slot = slot if slot is not None else solo_slot
+            if finished_slot is not None and isinstance(self.last, dict) and self.last is not last0:
+                self.last["slot"] = finished_slot

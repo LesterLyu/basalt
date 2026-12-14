@@ -15,7 +15,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from serve.frontend import ChatTemplate  # noqa: E402
-from serve.api.responses import (ENCRYPTED_PREFIX, ResponsesError, input_messages, request_tools,  # noqa: E402
+from serve.api.responses import (ENCRYPTED_PREFIX, ResponsesError, input_messages, request_tools, review_history,  # noqa: E402
                              allowed_tool_choice, template_kwargs, text_format)
 from serve.api.structured import jsonschema_modules  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
@@ -37,6 +37,18 @@ TOOLS = [{"type": "function", "name": "exec_command", "description": "Runs a com
 
 # ------------------------------------------------------------------------------------------------ parsing
 class Parsing(unittest.TestCase):
+    def test_review_policy_requires_a_tool_free_developer_header_and_user_transcript(self):
+        policy = {"role": "developer", "content": "REVIEW_POLICY\nCheck the action."}
+        step = {"role": "user", "content": "pending"}
+        self.assertTrue(review_history({"input": [policy, step]}))
+        self.assertTrue(review_history({"input": [dict(policy, content="REVIEW_POLICY\r\nCheck."), step, step]}))
+        self.assertFalse(review_history({"input": [policy, step], "tools": TOOLS}))
+        self.assertFalse(review_history({"input": [dict(policy, role="user"), step]}))
+        self.assertFalse(review_history({"input": [dict(policy, content="REVIEW_POLICY_EXTRA\n"), step]}))
+        self.assertFalse(review_history({"input": [policy, step, {"role": "assistant", "content": "done"}]}))
+        self.assertFalse(review_history({"input": [policy, {"type": "function_call_output"}]}))
+        self.assertFalse(review_history({"input": "REVIEW_POLICY\nCheck."}))
+
     def test_a_string_input_is_one_user_message(self):
         self.assertEqual(input_messages({"model": "basalt", "input": "hi", "instructions": "Be brief."}),
                          [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"}])

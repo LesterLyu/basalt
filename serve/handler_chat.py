@@ -17,7 +17,7 @@ from serve.config import checked_sampling
 from serve.frontend import anthropic_to_messages, forced_call, openai_to_messages
 from serve.api.openai import checked_n, checked_return_progress, checked_stream_options, openai_chunks, openai_collect
 from serve.api.responses import ResponsesError
-from serve.prompt import primed
+from serve.prompt import APPEND_HISTORY, primed
 from serve.service import _debug_req
 from serve.api.structured import StructuredOutputError, anthropic_format, check_format, prepare_tool_format
 from serve.tool_output import ToolOutputError
@@ -83,7 +83,7 @@ class ChatRoutes:
     def _responses(self, req):
         """POST /v1/responses (serve/api/responses.py); after the stream starts, errors are response.failed."""
         try:
-            ids, thinking, tools, max_new, asm, req, force = self._responses_prepare(req)
+            ids, thinking, tools, max_new, asm, req, force, session = self._responses_prepare(req)
         except ResponsesError as e:
             return self._json(e.status, e.body())
         except ModelBusy as e:
@@ -97,7 +97,7 @@ class ChatRoutes:
             last = time.monotonic()
             done = None
             with closing(self.svc.run(ids, thinking, tools, max_new, req, cancel, force=force,
-                                      session=self._session_id(req), live=self.live,
+                                      session=session, live=self.live,
                                       pin_session=self._pin_session(req))) as inference:
                 for kind, x in inference:
                     if kind == "event":
@@ -210,11 +210,16 @@ class ChatRoutes:
             raise ResponsesError(str(e), "tool_choice") from None
         kw = responses_api.template_kwargs(req)
         updates = ()
-        if choice != "none":
+        session = self._session_id(req)
+        review = responses_api.review_history(req)
+        if review and session:
+            # Only the cache owner changes. Keep the public session and the review policy intact.
+            session = "review:" + session
+        if choice != "none" and not review:
             key = req.get("prompt_cache_key")
-            session = key if isinstance(key, str) and key else self._session_id(req)
+            tool_session = key if isinstance(key, str) and key else session
             declared = kw.get("_prompt_tools", tools)
-            header, updates = self.svc.response_tools.replay(session, req, declared)
+            header, updates = self.svc.response_tools.replay(tool_session, req, declared)
             if updates or header is not declared:
                 kw["_prompt_tools"] = header
         messages = responses_api.input_messages(req, updates)
@@ -276,7 +281,8 @@ class ChatRoutes:
         include = req.get("include") if isinstance(req.get("include"), list) else []
         asm = responses_api.Assembler(req, self.svc.model, len(ids), names,
                                       "reasoning.encrypted_content" in include, validator, rid=self.live.id)
-        return ids, thinking, tools, max_new, asm, req, force
+        sampling = {**req, APPEND_HISTORY: True} if review else req
+        return ids, thinking, tools, max_new, asm, sampling, force, session
 
     def _anthropic(self, req):
         messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked)

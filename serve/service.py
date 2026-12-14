@@ -920,6 +920,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                                              ("decode_ms", last.get("decode_ms") or 0.0)):
                                 account.totals[key] += add
                             account._save_totals()
+                            if last.get("slot") is not None:
+                                st["slot"] = last["slot"]
                             if st.get("slot") is not None:
                                 self.slot_last[st["slot"]] = {"ctx": seen + n, "offered": last.get("drafts_offered"),
                                                               "accepted": last.get("drafts_accepted"), "at": time.time()}

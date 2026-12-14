@@ -354,6 +354,19 @@ int run_prompt_parts_test() {
               "a turn token that opens the user's turn only: before a session model's last token");
         check(turn_boundary(ink, in, 0, kTurn, -1, false) == 32, "the same without a last-token read: before the last turn token");
         check(turn_boundary(ink, in, in - 1, kTurn, -1, true) == -1, "nothing past the resume: no checkpoint");
+        const int64_t saved = turn_boundary(ink, in, 0, kTurn, -1, true, true);
+        check(saved == in - 8, "an extending user turn leaves the generation header and BPE tail out");
+        ink.resize((size_t) in - 3);
+        ink.insert(ink.end(), 18, 77);
+        const int64_t next = (int64_t) ink.size();
+        check(turn_boundary(ink, next, saved, kTurn, -1, true, true) == next - 8,
+              "an appended turn advances its checkpoint even when the user marker is behind the resume");
+        check(turn_boundary(ink, next, next - 5, kTurn, -1, true, true) == next - 1,
+              "the append checkpoint cannot rewind a longer match");
+        check(turn_boundary(q, qn, 0, kTurn, kReply, true, true) == header,
+              "a template with an explicit reply role keeps its own turn boundary");
+        check(turn_boundary(ink, next, 0, kTurn, -1, false, true) == 32,
+              "an engine without a last-token read keeps its turn boundary");
     }
     {
         // another slot's start of a prompt: a decoding slot's turn checkpoint, the cells below it unchanged

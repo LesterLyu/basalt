@@ -48,6 +48,7 @@ protected:
     std::string req_bias_text{};   // logit_bias=id:value,...: added to the verifier's logits (see ver.set_logit_bias)
     bool req_bias_present{};
     int64_t req_gprompt{};
+    bool req_append_history{};   ///< The client extends the last user turn without replaying the answer.
     int64_t req_reply{};   ///< reply=N: the first N ids are the prompt, the rest the reply being written (no turn begins there)
     /// The tokens of the reply that come before this run (past reply=N): a seeded draw counts on from them, so a reply
     /// that continues in a new run (a batch slot, the solo path again) draws what it would have drawn without the move.

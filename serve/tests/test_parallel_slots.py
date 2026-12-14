@@ -340,6 +340,39 @@ class ParallelSlots(test_parallel.ParallelCase):
         self.assertEqual([r[0] for r in requests], ["SGENI", "SGEN", "SGEN", "SGEN", "SGENI"])
         self.assertEqual([r[1] for r in requests], ["0", "1", "1", "1", "0"])
 
+    def test_responses_review_policy_shares_client_key_but_not_parent_slot(self):
+        self.start(2, reuse=True, slot_cache=True, slot0_solo=True, solo_any=True)
+        sent = []
+        send = self.engine._send
+
+        def record(line, **kwargs):
+            if line.startswith("SGEN "):
+                sent.append(line.split())
+            return send(line, **kwargs)
+
+        self.engine._send = record
+
+        def response(items):
+            body = {"model": "basalt", "input": items, "max_output_tokens": 16, "stream": True,
+                    "reasoning": {"effort": "none"}, "prompt_cache_key": "same-key"}
+            req = urllib.request.Request(self.base + "/v1/responses", data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                events = [json.loads(line[6:]) for line in r if line.startswith(b"data: {")]
+            self.assertEqual(events[-1]["type"], "response.completed")
+            return events[-1]["response"]["usage"]["input_tokens_details"]["cached_tokens"]
+
+        chat = "ordinary chat " + "a" * 1200
+        review = [{"role": "developer", "content": "REVIEW_POLICY\nCheck the action."},
+                  {"role": "user", "content": "review transcript " + "b" * 1400}]
+        response(chat)
+        response(review)
+        self.assertGreater(response(chat + " next turn"), 1000)
+        self.assertGreater(response(review + [{"role": "user", "content": "next action"}]), 1300)
+        self.assertEqual([r[1] for r in sent], ["0", "1", "0", "1"])
+        self.assertEqual([r["slot"] for r in self.svc.history], [0, 1, 0, 1])
+        self.assertEqual(["append_history=1" in r for r in sent], [False, True, False, True])
+
     def test_responses_cache_key_keeps_review_requests_in_their_slot(self):
         self.start(2, reuse=True, slot_cache=True, slot0_solo=True, solo_any=True)
 

@@ -319,6 +319,13 @@ class ServicePrompt:
         s = self.status if st is None else st
         if now - last_print < (READ_PRINT_EVERY if s.get("first_token") is None else every):
             return last_print
+        if s.get("thread") is not None and getattr(self.engine, "batch", 0):
+            view = self._engine_slots(self.engine.batch)
+            for b, row in enumerate(view or ()):
+                if row["owner"] == s["thread"]:
+                    with self.status_lock:
+                        s["slot"] = b
+                    break
         if s.get("first_token") is None:
             with self.status_lock:
                 cur = st if st is not None else self.status

@@ -208,6 +208,21 @@ def _without_leading_tools(items, leading):
     return [item for i, item in enumerate(items) if i not in leading] if leading else items
 
 
+def review_history(req: dict) -> bool:
+    """DSH appends user entries to a review transcript, reusing the parent chat's cache key."""
+    items = req.get("input")
+    if req.get("tools") or not isinstance(items, list) or len(items) < 2:
+        return False
+    head = items[0]
+    if not isinstance(head, dict) or head.get("role") != "developer" or head.get("type", "message") != "message":
+        return False
+    policy = head.get("content")
+    if not isinstance(policy, str) or not policy.startswith(("REVIEW_POLICY\n", "REVIEW_POLICY\r\n")):
+        return False
+    return all(isinstance(item, dict) and item.get("type", "message") == "message" and item.get("role") == "user"
+               for item in items[1:])
+
+
 def input_messages(req: dict, tool_updates=()) -> list[dict]:
     """`instructions` + `input` -> the chat template's messages."""
     messages = []
