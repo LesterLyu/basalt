@@ -85,6 +85,32 @@ int main() {
     unpin_ram(host, whole);
     ck(cudaGetLastError());
 
+    if constexpr (kBoundHostRegistration) {
+        const std::vector<uint8_t*> spans{host};
+        const std::vector<uint64_t> sizes{3 * chunk};
+        auto single = pin_ram_spans(spans, sizes, false);
+        require(!single[0].sliced && single[0].registered_bytes == 3 * chunk, "default registration split a layer");
+        unpin_ram(host, single[0]);
+        auto pieces = pin_ram_spans(spans, sizes, false, {{2 * chunk, {0, chunk, chunk + 1, 2 * chunk}}});
+        const auto& p = pieces[0];
+        require(p.sliced && p.slices == 2 && p.registered_bytes == 3 * chunk &&
+                p.slice_starts == std::vector<uint64_t>{0, 2 * chunk}, "chunk cap or short last slice");
+        roundtrip(host, 2 * chunk, cards);
+        roundtrip(host + 2 * chunk, chunk, cards);
+        unpin_ram(host, p);
+        auto unsafe = pin_ram_spans(spans, sizes, false, {{chunk, {0, chunk + 1, 2 * chunk}}});
+        require(!unsafe[0].registered_bytes && !unsafe[0].refused.empty(), "split inside an expert");
+        ck(cudaHostRegister(host + 2 * chunk, chunk, cudaHostRegisterPortable));
+        auto blocked = pin_ram_spans(spans, sizes, false, {{chunk, {0, chunk, 2 * chunk}}});
+        const auto& failed = blocked[0];
+        require(!failed.registered_bytes && failed.slice_starts.empty() && !failed.refused.empty(),
+                "failed registration left a partially pinned expert span");
+        unpin_ram(host, failed);
+        ck(cudaHostRegister(host, 2 * chunk, cudaHostRegisterPortable));
+        ck(cudaHostUnregister(host));
+        ck(cudaHostUnregister(host + 2 * chunk));
+    }
+
     {
         // The last range belongs to another registration. Whole registration must fail without taking ownership of it.
         ck(cudaHostRegister(host + 2 * chunk, chunk, cudaHostRegisterPortable | cudaHostRegisterMapped));

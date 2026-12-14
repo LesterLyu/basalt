@@ -66,7 +66,14 @@ private:
 
 RamPin pin_ram(const RamAllocation& allocation, const std::vector<uint64_t>& bounds, bool mapped,
                const uint8_t** device = nullptr);
-std::vector<RamPin> pin_ram_spans(const std::vector<RamAllocation>& allocations, bool mapped);
+/// Ordered expert boundaries. A single DMA must stay inside one registration.
+struct RamPinChunks {
+    uint64_t limit = 0;
+    std::vector<uint64_t> starts;
+};
+RamPin pin_expert_ram(const RamAllocation& allocation, const RamPinChunks& chunks);
+std::vector<RamPin> pin_ram_spans(const std::vector<RamAllocation>& allocations, bool mapped,
+                                  const std::vector<RamPinChunks>& chunks = {});
 
 /// Keeps [base, base + bytes) of backed host memory that the CPU reads (an n-gram table: RamTable) in physical memory. Where the driver's registration is unbounded it page-locks the range, which no locked-memory limit
 /// of the process caps; where registration draws on an adapter's shared-memory budget, which the expert tiers are
@@ -189,6 +196,7 @@ bool pin_reaches_cma(uint64_t bytes);
 bool pin_reaches_cma(uint64_t bytes, const platform::HostMemory& m);
 
 /// Pins each span, stopping the driver at the shared-memory budget; the rest are locked.
-std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std::vector<uint64_t>& bytes, bool mapped);
+std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std::vector<uint64_t>& bytes, bool mapped,
+                                  const std::vector<RamPinChunks>& chunks = {});
 
 }  // namespace basalt::core

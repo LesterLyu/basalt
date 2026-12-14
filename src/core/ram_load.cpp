@@ -158,7 +158,7 @@ const uint8_t* ram_pin_alias(const std::vector<uint64_t>& starts,
 
 namespace {
 RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const std::vector<uint64_t>& bounds,
-                        bool mapped, const uint8_t** device, uint64_t remaining = ~uint64_t(0)) {
+                        bool mapped, const uint8_t** device, uint64_t remaining = ~uint64_t(0), const RamPinChunks& chunks = {}) {
     RamPin p;
     if (device) *device = nullptr;
     uint64_t allowance = 0;
@@ -191,14 +191,36 @@ RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const st
         return false;
     };
     const uint8_t* alias = nullptr;
-    if (bytes && !p.capped && register_range(0, bytes, alias)) {
+    const bool split = chunks.limit && bytes > chunks.limit && !mapped && !device;
+    if (bytes && !split && !p.capped && register_range(0, bytes, alias)) {
         p.registered_bytes = bytes;
         if (device) *device = alias;
-    } else if (bytes && bounds.size() >= 2) {
+    } else if (bytes && (bounds.size() >= 2 || (split && !p.capped))) {
         p.sliced = true;
         const uint64_t page = platform::system_page_size();
-        for (size_t i = 0; i + 1 < bounds.size(); ++i) {
-            const uint64_t off = bounds[i], end = bounds[i + 1];
+        std::vector<uint64_t> cuts;
+        if (split) {
+            cuts.push_back(0);
+            // Select the last page-aligned expert boundary within each limit.
+            size_t next = 0;
+            while (bytes - cuts.back() > chunks.limit) {
+                uint64_t cut = cuts.back();
+                while (next < chunks.starts.size() && chunks.starts[next] <= cuts.back() + chunks.limit) {
+                    const uint64_t at = chunks.starts[next++];
+                    if (at > cut && page && at % page == 0) cut = at;
+                }
+                if (cut == cuts.back()) {
+                    p.refused = "no page-aligned expert boundary within the pin chunk limit";
+                    cuts.clear();
+                    break;
+                }
+                cuts.push_back(cut);
+            }
+            if (!cuts.empty()) cuts.push_back(bytes);
+        }
+        const auto& edges = split ? cuts : bounds;
+        for (size_t i = 0; i + 1 < edges.size(); ++i) {
+            const uint64_t off = edges[i], end = edges[i + 1];
             if (off != p.registered_bytes || end <= off || end > bytes || !page || off % page || end % page ||
                 (p.capped && end > p.cap)) break;
             alias = nullptr;
@@ -207,6 +229,12 @@ RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const st
             if (device) p.slice_devices.push_back(alias);
             p.registered_bytes = end;
             ++p.slices;
+        }
+        if (split && p.registered_bytes < bytes) {
+            unpin_ram(base, p);
+            p.slice_starts.clear();
+            p.registered_bytes = p.slices = 0;
+            p.sliced = false;
         }
         if (device && !p.slice_devices.empty()) *device = p.slice_devices.front();
         if (p.registered_bytes == bytes) p.refused.clear();
@@ -442,7 +470,16 @@ RamPin pin_ram(const RamAllocation& allocation, const std::vector<uint64_t>& bou
     return pin_ram(allocation.data(), allocation.capacity(), allocation.bytes(), bounds, mapped, device);
 }
 
-std::vector<RamPin> pin_ram_spans(const std::vector<RamAllocation>& allocations, bool mapped) {
+RamPin pin_expert_ram(const RamAllocation& allocation, const RamPinChunks& chunks) {
+    if (platform::kBoundHostRegistration && chunks.limit && allocation.capacity() > chunks.limit &&
+        !allocation.allocation_pinned())
+        return pin_ram_bounded(allocation.data(), allocation.capacity(), allocation.bytes(), {}, false, nullptr,
+                               ~uint64_t(0), chunks);
+    return pin_ram(allocation, {}, false);
+}
+
+std::vector<RamPin> pin_ram_spans(const std::vector<RamAllocation>& allocations, bool mapped,
+                                  const std::vector<RamPinChunks>& chunks) {
     std::vector<uint8_t*> ordinary;
     std::vector<uint64_t> bytes;
     bool has_ordinary = false;
@@ -451,13 +488,14 @@ std::vector<RamPin> pin_ram_spans(const std::vector<RamAllocation>& allocations,
         bytes.push_back(a.bytes());
         has_ordinary = has_ordinary || ordinary.back() != nullptr;
     }
-    auto pins = has_ordinary ? pin_ram_spans(ordinary, bytes, mapped) : std::vector<RamPin>(allocations.size());
+    auto pins = has_ordinary ? pin_ram_spans(ordinary, bytes, mapped, chunks) : std::vector<RamPin>(allocations.size());
     for (size_t i = 0; i < allocations.size(); ++i)
         if (allocations[i].allocation_pinned()) pins[i] = pin_ram(allocations[i], {}, mapped);
     return pins;
 }
 
-std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std::vector<uint64_t>& bytes, bool mapped) {
+std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std::vector<uint64_t>& bytes, bool mapped,
+                                  const std::vector<RamPinChunks>& chunks) {
     uint64_t budget = 0;
     std::string why;
     const size_t n = std::min(spans.size(), bytes.size());
@@ -478,7 +516,9 @@ std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std:
             const uint64_t padded = ram_padded(bytes[i]);
             // Adapter usage can lag registration; also charge each span against the initial allowance.
             const uint64_t remaining = known ? (budget > pinned ? budget - pinned : 0) : ~uint64_t(0);
-            pins[i] = pin_ram_bounded(spans[i], padded, bytes[i], {}, mapped, nullptr, remaining);
+            const RamPinChunks whole;
+            pins[i] = pin_ram_bounded(spans[i], padded, bytes[i], {}, mapped, nullptr, remaining,
+                                      i < chunks.size() ? chunks[i] : whole);
             pinned += pins[i].registered_bytes;
         }
     } else {
