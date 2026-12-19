@@ -98,7 +98,8 @@ int main() {
         spec.peer_reserve_mib = 450;
         CHECK(core::ExpertTier(spec).peer_reserve_bytes(1) == (450ULL << 20));
         spec.peer_reserves_mib = {450, 2600, 0};
-        core::ExpertTier tier(spec);
+        auto tier_ptr = std::make_unique<core::ExpertTier>(spec);
+        auto& tier = *tier_ptr;
         CHECK(tier.peer_reserve_bytes(0) == (450ULL << 20));
         CHECK(tier.peer_reserve_bytes(1) == (2600ULL << 20));
         CHECK(tier.peer_reserve_bytes(2) == 0);
@@ -133,7 +134,8 @@ int main() {
         spec.diag_tier_ram = kExperts;   // every expert in RAM: the slots are copies the stream moves
         spec.diag_tier_vram = kSlots;
         spec.admit_uses = k;
-        core::ExpertTier tier(spec);
+        auto tier_ptr = std::make_unique<core::ExpertTier>(spec);
+        auto& tier = *tier_ptr;
         float* h_rows = nullptr;
         CHECK(cudaHostAlloc((void**) &h_rows, 128 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
         core::LoadPlan plan;
@@ -245,7 +247,8 @@ int main() {
         spec.layer_weights = {1.5f, 1.f, 0.5f};
         spec.lend_segment = 2ull << 20;
         spec.keep_main_homes = homes;
-        core::ExpertTier tier(spec);
+        auto tier_ptr = std::make_unique<core::ExpertTier>(spec);
+        auto& tier = *tier_ptr;
         float* h_rows = nullptr;
         CHECK(cudaHostAlloc((void**) &h_rows, 128 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
         core::LoadPlan plan;
@@ -437,7 +440,8 @@ int main() {
         cudaSetDevice(0);
         const uint64_t keep = (uint64_t) 20 << 20;   // what the card leaves for homes above its own buffers: a few of the 48
         spec.peer_reserve_mib = (int) ((free1 - keep) >> 20);
-        core::ExpertTier tier(spec);
+        auto tier_ptr = std::make_unique<core::ExpertTier>(spec);
+        auto& tier = *tier_ptr;
         float* h_rows = nullptr;
         CHECK(cudaHostAlloc((void**) &h_rows, 128 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
         core::LoadPlan plan;
@@ -555,7 +559,8 @@ int main() {
             spec.fetch_scratch = 4;
             spec.admit_margin = 2;
             spec.victim_half_life = 64;
-            core::ExpertTier tier(spec);
+            auto tier_ptr = std::make_unique<core::ExpertTier>(spec);
+            auto& tier = *tier_ptr;
             float* h_rows = nullptr;
             CHECK(cudaHostAlloc((void**) &h_rows, 32 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
             core::LoadPlan plan;
@@ -1214,22 +1219,23 @@ int main() {
                     sp.gpus.cards.back().device = dev;
                     return sp;
                 };
-                core::ExpertTier t0(make_split_spec(0)), t1(make_split_spec(1));
+                auto t0 = std::make_unique<core::ExpertTier>(make_split_spec(0));
+                auto t1 = std::make_unique<core::ExpertTier>(make_split_spec(1));
                 core::LoadPlan pl0, pl1;
                 core::ExpertTier::Reserve r0, r1;
                 std::string e0, e1;
                 CHECK(cudaSetDevice(0) == cudaSuccess);
-                bool ok0 = t0.open(r0, h_rows, pl0, e0);
-                if (ok0) { core::Loader ld; ok0 = ld.run(pl0, e0) && t0.attach(e0); }
+                bool ok0 = t0->open(r0, h_rows, pl0, e0);
+                if (ok0) { core::Loader ld; ok0 = ld.run(pl0, e0) && t0->attach(e0); }
                 CHECK(cudaSetDevice(1) == cudaSuccess);
-                bool ok1 = t1.open(r1, h_rows, pl1, e1);
-                if (ok1) { core::Loader ld; ok1 = ld.run(pl1, e1) && t1.attach(e1); }
+                bool ok1 = t1->open(r1, h_rows, pl1, e1);
+                if (ok1) { core::Loader ld; ok1 = ld.run(pl1, e1) && t1->attach(e1); }
                 CHECK(ok0 && ok1);
                 if (ok0 && ok1) {
                     for (int active : {0, 1}) {
                         CHECK(cudaSetDevice(active) == cudaSuccess);
-                        const auto c0 = t0.slots_by_card();
-                        const auto c1 = t1.slots_by_card();
+                        const auto c0 = t0->slots_by_card();
+                        const auto c1 = t1->slots_by_card();
                         CHECK(c0.size() == 1 && c0[0].device == 0 && c0[0].slots > 0 && c0[0].bytes > 0);
                         CHECK(c1.size() == 1 && c1[0].device == 1 && c1[0].slots > 0 && c1[0].bytes > 0);
                     }
