@@ -179,6 +179,8 @@ public:
     int64_t segment_bytes() const { return seg_; }
     /// Bytes of the arena backed by VRAM now (a whole number of segments; the arena when not segmented).
     int64_t mapped_bytes() const;
+    /// Restoring the final VMM segment also needs its padding, even if the last slot ends earlier.
+    int64_t full_mapped_bytes() const { return segs_.empty() ? full_bytes() : (int64_t) layout_.total; }
     /// Unmaps every segment past the first `keep_bytes` (rounded UP to a segment boundary): `slots()` becomes the
     /// slots wholly inside what stays.  Waits for the device first.  False with `err` when not segmented or a driver
     /// call failed.

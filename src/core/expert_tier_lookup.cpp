@@ -27,7 +27,7 @@ const uint8_t* ExpertTier::blob_of(int layer, int e) const {
 const uint8_t* ExpertTier::slot_ptr(int32_t slot) const {
     const int64_t nb = base_slots();
     if (slot < nb) return cache_.device_slot(phys_.empty() ? slot : phys_[(size_t) slot]);
-    return ext_.device_slot((int32_t) (slot - nb));
+    return ext_.device_slot(ext_phys_.empty() ? (int32_t) (slot - nb) : ext_phys_[(size_t) (slot - nb)]);
 }
 
 int32_t ExpertTier::take_spare(int layer, uint64_t bytes) {
@@ -508,7 +508,7 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
     if (homes_.main == 0 || can_swap_home)
         scan(base_lo_[(size_t) layer], live_n(layer));
     if (ext_per_layer_ && (!s_.exclusive_main_cache || can_swap_home))
-        scan(base_slots() + (int64_t) layer * ext_per_layer_, ext_per_layer_);
+        scan(extra_lo(layer), extra_live(layer));
     if (slot < 0 && !looks_.empty()) best = tick_;
     return slot;
 }

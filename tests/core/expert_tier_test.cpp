@@ -224,8 +224,9 @@ int main() {
     }
     // a bounded lend (ExpertTierSpec::lend_segment) with copies weighted by layer: half the arena goes, every layer keeps a
     // prefix of its slots in proportion to its share and its most recently used experts, every slot it says it holds has
-    // the pack's bytes, and reclaim maps the slots again
-    {
+    // the pack's bytes, and reclaim maps the slots again. Repeat with a fixed base of GPU homes.
+    for (bool homes : {false, true}) {
+        if (homes && (!core::vmm::supported() || core::current_device_unified_memory())) continue;
         core::ExpertTierSpec spec;
         spec.area = "basalt test";
         spec.name = "test";
@@ -243,12 +244,19 @@ int main() {
         spec.admit_uses = 1;
         spec.layer_weights = {1.5f, 1.f, 0.5f};
         spec.lend_segment = 2ull << 20;
+        spec.keep_main_homes = homes;
         core::ExpertTier tier(spec);
         float* h_rows = nullptr;
         CHECK(cudaHostAlloc((void**) &h_rows, 128 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
         core::LoadPlan plan;
         std::string err;
         core::ExpertTier::Reserve reserve;
+        if (homes) {
+            size_t avail = 0, total = 0;
+            CHECK(core::gpu_mem_info(&avail, &total) == cudaSuccess);
+            reserve.homes = avail - 6 * kLayers * blob;
+            reserve.beside_homes = avail;  // a standing short workspace would leave no extra slots
+        }
         bool ok = tier.open(reserve, h_rows, plan, err);
         if (ok) {
             core::Loader loader;
@@ -256,7 +264,7 @@ int main() {
         }
         if (!ok) std::fprintf(stderr, "bounded lend: %s\n", err.c_str());
         CHECK(ok);
-        CHECK(tier.partial_lend());
+        CHECK(homes ? tier.segmented_copies() : tier.partial_lend());
         auto held = [&](int l) {
             int n = 0;
             for (int e = 0; e < kExperts; ++e) n += tier.locate(l, e).dev != nullptr;
@@ -290,7 +298,37 @@ int main() {
             }
             tier.settle();
         };
-        if (ok) {
+        if (ok && homes) {
+            const auto ram = tier.ram_bytes();
+            const int64_t full = tier.slots();
+            CHECK(full == 24 * kLayers);
+            CHECK(held(0) == 36 && held(1) == 24 && held(2) == 12);
+            CHECK(bytes_right());
+            for (int pass = 0; pass < 3; ++pass) {
+                run(64);
+                size_t avail = 0, total = 0;
+                CHECK(core::gpu_mem_info(&avail, &total) == cudaSuccess);
+                CHECK(tier.lend(1) && tier.slots() == full);
+                CHECK(!tier.lend(avail + tier.loanable_bytes() + spec.lend_segment));
+                CHECK(tier.slots() == full);
+                CHECK(tier.lend(avail + spec.lend_segment));
+                CHECK(tier.slots() < full && tier.slots() > 6 * kLayers);
+                CHECK(bytes_right());
+                run(64);
+                CHECK(bytes_right());
+                if (pass == 1) {
+                    tier.lend_all();
+                    CHECK(tier.slots() == 6 * kLayers);
+                    run(32);
+                    CHECK(bytes_right());
+                }
+                CHECK(tier.reclaim(err));
+                tier.grow();
+                CHECK(tier.slots() == full && tier.ram_bytes() == ram);
+                CHECK(held(0) == 36 && held(1) == 24 && held(2) == 12);
+                CHECK(bytes_right());
+            }
+        } else if (ok) {
             run(400);
             const int64_t full = tier.slots();
             int before[kLayers];
@@ -700,9 +738,11 @@ int main() {
             }
             // Keep only the base homes. Even with all the other experts mirrored in RAM,
             // the base can trade an exact-width place while the LRU copies are lent out.
-            {
+            for (bool segmented : {false, true}) {
+                if (segmented && (!core::vmm::supported() || core::current_device_unified_memory())) continue;
                 auto sp = spec;
                 sp.keep_main_homes = true;
+                sp.lend_segment = segmented ? 2ull << 20 : 0;
                 sp.diag_tier_vram = 30;
                 sp.resident_budget = 0;
                 sp.vram_reserve_mib = 0;
@@ -719,7 +759,18 @@ int main() {
                 if (!ready) std::fprintf(stderr, "v8 mixed: %s\n", err.c_str());
                 if (ready) {
                     CHECK(mixed.spill().experts == 0 && mixed.slots() == 30 * kV8Layers);
+                    CHECK(mixed.segmented_copies() == segmented);
                     const auto bytes = mixed.ram_bytes();
+                    if (segmented) {
+                        const auto mapped = mixed.loanable_bytes();
+                        CHECK(core::gpu_mem_info(&avail, &total) == cudaSuccess);
+                        CHECK(mixed.lend(avail + sp.lend_segment));
+                        CHECK(mixed.slots() < 30 * kV8Layers && mixed.slots() > 20 * kV8Layers);
+                        CHECK(mixed.closed_wanted(0) == mapped - mixed.loanable_bytes());
+                        CHECK(mixed.closed_wanted(0) >= sp.lend_segment);
+                        mixed.grow();
+                        CHECK(mixed.slots() == 30 * kV8Layers && !mixed.closed_wanted(0));
+                    }
                     CHECK(mixed.shrink());
                     CHECK(mixed.slots() < 30 * kV8Layers && mixed.slots() > 20 * kV8Layers);
                     const int32_t id[] = {40};

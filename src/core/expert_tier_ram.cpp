@@ -647,11 +647,22 @@ void ExpertTier::plan_ext_classes(int layer, int64_t N, std::vector<SlotClass>& 
         if (cnt[i] > 0) out.push_back({szs[i], cnt[i]});
 }
 
+std::vector<int64_t> ExpertTier::extra_counts(int64_t n) const {
+    if (!copy_budget_ || (int) s_.layer_weights.size() != n_layers_)
+        return std::vector<int64_t>((size_t) n_layers_, n);
+    // Apportion the whole decode tier as in copies-only mode, then take out the
+    // permanent places. Each layer still owns its homes and the peer's share.
+    auto counts = policy::layer_slots(per_layer_ + n, s_.layer_weights, per_layer_, n_expert_ - homes_.peer);
+    for (auto& count : counts) count -= per_layer_;
+    return counts;
+}
+
 uint64_t ExpertTier::tiered_ext_bytes(int64_t ext_per_layer) const {
     std::vector<SlotClass> cls;
+    const auto counts = extra_counts(ext_per_layer);
     uint64_t total = core::ExpertCache::kReadPast;
     for (int l = 0; l < n_layers_; ++l) {
-        plan_ext_classes(l, ext_per_layer, cls);
+        plan_ext_classes(l, counts[(size_t) l], cls);
         for (const SlotClass& sc : cls) total += (uint64_t) sc.count * sc.cap;
     }
     return total;
@@ -692,7 +703,7 @@ void ExpertTier::seed_copies_enqueue(int64_t n_each, bool base_shares) {
     if (!base_ready()) return;
     const bool sized = !base_cap_.empty() || !ext_cap_.empty();
     for (int l = 0; l < n_layers_; ++l) {
-        const int64_t n = base_shares ? base_n(l) : n_each;
+        const int64_t n = base_shares ? base_n(l) : segmented_copies() ? extra_live(l) : n_each;
         for (int64_t r = 0, placed = 0; r < n_expert_ && placed < n; ++r) {
             const int e = ranked(l, (int) r);
             if (!pinned(l, e) || res_[(size_t) l * n_expert_ + e] >= 0) continue;

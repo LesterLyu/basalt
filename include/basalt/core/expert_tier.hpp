@@ -270,6 +270,7 @@ public:
     /// Whether lend() can give up part of the base arena (ExpertTierSpec::lend_segment, copies, a segmented arena).
     bool partial_lend() const { return !live_.empty(); }
     bool segmented_homes() const { return s_.exclusive_main_cache && ext_.segmented(); }
+    bool segmented_copies() const { return !ext_lo_.empty(); }
     /// Leaves `bytes` device bytes free above the floor by giving up the fewest slots: the ones beside the base arena,
     /// then each layer's last base slots in proportion to its share (the arena's tail holds every layer's last ones).
     /// For a segmented base arena the most recently used experts move into the slots it keeps. False if the available
@@ -621,10 +622,19 @@ private:
     int64_t live_n(int layer) const { return live_.empty() ? base_n(layer) : live_[(size_t) layer]; }
     int64_t live_base() const;
     void count_live();
-    /// Moves the most recently used experts of each layer into its first keep[layer] base slots and clears the rest.
-    void keep_hottest(const std::vector<int64_t>& keep);
+    /// Keep the hottest copies in the remaining prefix. A loan beside homes never touches the homes.
+    void keep_hottest(const std::vector<int64_t>& keep, bool extra_only = false);
     core::ExpertCache ext_;                 ///< slots beside the base arena, open only while no prompt workspace is
-    int64_t ext_per_layer_ = 0;             ///< slots each layer owns in `ext_`
+    int64_t ext_per_layer_ = 0;             ///< average slots per layer in the full extension
+    // RAM-backed copies beside permanent homes can lend a suffix of their physical storage.
+    uint64_t copy_budget_ = 0;
+    std::vector<int64_t> ext_lo_, ext_live_;
+    std::vector<int32_t> ext_phys_;
+    int64_t extra_lo(int l) const { return base_slots() + (ext_lo_.empty() ? l * ext_per_layer_ : ext_lo_[(size_t) l]); }
+    int64_t extra_live(int l) const { return ext_live_.empty() ? ext_per_layer_ : ext_live_[(size_t) l]; }
+    std::vector<int64_t> extra_counts(int64_t n) const;
+    bool lend_copies(uint64_t bytes);
+    void regrow_copies();
     /// [ext slot] byte capacity of each ext_ slot when multi-class mixed-rate sizing is active (empty = uniform max_blob).
     std::vector<uint64_t> ext_cap_;
     bool ram_queued_ = false;               ///< the RAM tier's reads are in the start's pass

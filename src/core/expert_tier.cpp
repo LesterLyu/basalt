@@ -525,6 +525,15 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         return false;
     }
     if (!s_.exclusive_main_cache && !open_base(per_layer_, err)) return false;
+    // Size RAM-backed extensions from the same free-memory sample as a copies-only tier.
+    // The fixed homes have already been charged to the long-prompt budget. Only the
+    // remainder can be lent, so it must be large enough to replace the short workspace.
+    if (s_.keep_main_homes && homes_.main && !s_.exclusive_main_cache && s_.lend_segment &&
+        !s_.profile_layers && !unified && core::vmm::supported() && copies > per_layer_) {
+        const uint64_t room = free_b + floor_credit(reserve.copies);
+        const uint64_t fixed = vram_floor + reserve.copies + cache_.full_bytes();
+        if (room > fixed) copy_budget_ = room - fixed;
+    }
     if (!peers_.empty()) peer_set_homes(homes_.peer);
     res_.assign((size_t) n_layers_ * n_expert_, -1);
     stamp_.assign((size_t) n_layers_ * n_expert_, 0);

@@ -348,6 +348,13 @@ bool KernelOps::ensure_positions(int64_t positions, std::string& err) {
         }
         if (attempt == 0 && tier_) {
             cudaDeviceSynchronize();
+            if (tier_->segmented_copies() && need > 0) {
+                const int64_t before = tier_->slots();
+                if (tier_->lend(need)) {
+                    if (tier_->slots() < before) lent_here_ = true;
+                    continue;
+                }
+            }
             tier_->shrink();
             continue;
         }
