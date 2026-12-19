@@ -9,6 +9,7 @@ import pkgutil
 import unittest
 from pathlib import Path
 
+from serve.api.responses import template_kwargs as responses_kwargs
 from serve.engine.mock import MockEngine
 from serve.frontend import EFFORT_TIERS, ChatTemplate, anthropic_to_messages, effort_kwargs, openai_to_messages
 from serve.handler import serve
@@ -218,7 +219,7 @@ class EffortTiers(unittest.TestCase):
         self.assertEqual(qwen4.supported_efforts(), ["max", "high", "low", "none"])     # medium runs as its high
         self.assertEqual(qwen4.default_effort(), "high")
         deepseek = tier_service(DeepSeek41())
-        self.assertEqual(deepseek.supported_efforts(), ["max", "high", "low", "none"])  # its medium renders as high
+        self.assertEqual(deepseek.supported_efforts(), ["max", "high", "medium", "low", "none"])
         self.assertEqual(deepseek.default_effort(), "high")
         inkling = tier_service(Inkling2(), fixture("inkling2_chat_template.jinja"))
         self.assertEqual(inkling.supported_efforts(), ["max", "high", "medium", "low", "minimal", "none"])   # xhigh is max
@@ -400,10 +401,19 @@ class Vocabulary(unittest.TestCase):
 
     def test_deepseek_levels(self):
         svc = deepseek_service()
-        for effort, n in (("low", 50), ("medium", 75), ("high", 75), ("xhigh", 100), ("max", 100), ("40", 40)):
+        for effort, n in (("low", 50), ("medium", 62), ("high", 75), ("xhigh", 100), ("max", 100), ("40", 40)):
             self.assertIn(f"Reasoning Effort: {n} ", self.render(svc, effort), effort)
         self.assertNotIn("Reasoning Effort", self.render(svc, "none"))
-        self.assertEqual(self.render(svc, "medium"), self.render(svc, "high"))      # medium is the model's own, high
+        self.assertEqual(self.render(svc, "medium"), self.render(svc, 62))
+
+    def test_deepseek_responses_efforts(self):
+        svc = deepseek_service()
+        for effort, expected in ((None, "high"), ("none", "none"), ("low", 50), ("medium", 62),
+                                 ("high", 75), ("xhigh", 100), ("max", 100)):
+            with self.subTest(effort=effort):
+                req = {} if effort is None else {"reasoning": {"effort": effort}}
+                kw = svc.thinking_kwargs(responses_kwargs(req))
+                self.assertEqual(svc.render_prompt(HISTORY[:1], None, kw), self.render(svc, expected))
 
     def test_a_number_is_deepseeks_alone(self):
         with self.assertRaises(ValueError):
@@ -422,7 +432,7 @@ class HarnessReplay(unittest.TestCase):
     """The body quecto-harness sends, with and without the caps /props reports, renders the effort it asked for."""
     WANT = {"qwen": {"xhigh": "effort is set to xhigh", "high": "effort is set to xhigh", "medium": "",
                      "low": "effort is set to low"},
-            "ds": {"xhigh": "Reasoning Effort: 100 ", "high": "Reasoning Effort: 75 ", "medium": "Reasoning Effort: 75 ",
+            "ds": {"xhigh": "Reasoning Effort: 100 ", "high": "Reasoning Effort: 75 ", "medium": "Reasoning Effort: 62 ",
                    "low": "Reasoning Effort: 50 "}}
 
     def prompt(self, svc, body):

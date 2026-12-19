@@ -36,9 +36,6 @@ _CONTENT_HOLD = (CALLS_GAP + CALLS_START, CALLS_START)
 _VALUE_HOLD = (PARAM_END,)
 _JSON_ENCODE = json.JSONEncoder(ensure_ascii=False).encode
 
-# the frontend's levels -> the encoder's scale (low 50, high 75, max 100, or 1-100); medium is the model's default (high)
-EFFORTS = {"low": "low", "medium": None, "high": "high", "max": "max"}
-
 
 class DeepseekTemplate:
     """Renders messages with DeepSeek's encoder, taking the same keyword arguments as the Jinja template."""
@@ -56,7 +53,8 @@ class DeepseekTemplate:
             else:
                 msgs.insert(0, {"role": "system", "content": "", "tools": wrapped})
         mode = "thinking" if enable_thinking is not False else "chat"
-        effort = EFFORTS.get(reasoning_effort, reasoning_effort)
+        # The encoder names low, high and max. Give medium its own value on the same 1-100 scale.
+        effort = 62 if reasoning_effort == "medium" else reasoning_effort
         if drop_thinking is None:
             drop_thinking = not bool(tools)
         text = enc.encode_messages(msgs, thinking_mode=mode, reasoning_effort=effort, drop_thinking=drop_thinking)
