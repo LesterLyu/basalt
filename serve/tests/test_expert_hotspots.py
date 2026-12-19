@@ -21,6 +21,7 @@ class Protocol(unittest.TestCase):
         e.info["expert_hotspots_protocol"] = 1
         e.lines, e.slot_q, e.prompt_q = queue.Queue(), [queue.Queue()], queue.Queue()
         e.trace_q = queue.Queue()
+        e.cache_q = queue.Queue()
         return e
 
     def test_isolated_sequence_and_no_generation_consumption(self):

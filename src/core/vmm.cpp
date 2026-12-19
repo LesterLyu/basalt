@@ -129,9 +129,10 @@ namespace {
 // memory.  The device aliases of a host VMM range are read by more than the card that made it: a layer split's later
 // stage with experts out of VRAM stages its PCIe groups out of the experts' RAM copy with a copy kernel on its own
 // card, and a card left out of the access list faults on that read (an illegal memory access that ends the engine).
-std::vector<CUmemAccessDesc> host_access(const CUmemLocation& host, int dev) {
+std::vector<CUmemAccessDesc> host_access(const CUmemLocation& host, int dev, bool all_devices) {
     std::vector<CUmemAccessDesc> a = {{host, CU_MEM_ACCESS_FLAGS_PROT_READWRITE},
                                       {{CU_MEM_LOCATION_TYPE_DEVICE, dev}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE}};
+    if (!all_devices) return a;
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess) { (void) cudaGetLastError(); return a; }
     for (int d = 0; d < count; ++d)
@@ -177,7 +178,7 @@ HostMapping alloc_host(uint64_t bytes, HostBacking backing, bool map_peers) {
         }
     }
 #else
-    if (map_peers) access = host_access(prop.location, dev);
+    access = host_access(prop.location, dev, map_peers);
 #endif
     CUdeviceptr p = 0;
     uint8_t* host = nullptr;
@@ -239,10 +240,10 @@ void free_host(HostMapping mapping) {
     fns().address_free(p, mapped);
 }
 
-uint8_t* reserve(uint64_t bytes) {
+uint8_t* reserve(uint64_t bytes, uint64_t align) {
     const Fns& v = fns();
     CUdeviceptr va = 0;
-    if (!v.ok || v.reserve(&va, (size_t) bytes, 0, 0, 0) != CUDA_SUCCESS) return nullptr;
+    if (!v.ok || v.reserve(&va, (size_t) bytes, (size_t) align, 0, 0) != CUDA_SUCCESS) return nullptr;
     return reinterpret_cast<uint8_t*>(va);
 }
 

@@ -8,6 +8,18 @@ from serve.tool_output import REPAIR_TURN, orphaned_tool_tail
 from serve.util.text import IM_END
 
 
+class _Renderer(frontend.ChatTemplate):
+    def render(self, messages, tools=None, add_generation_prompt=True, **kwargs):
+        # The Qwen Jinja template serializes OpenAI tool objects; the frontend supplies bare functions.
+        if tools:
+            tools = [
+                tool if tool.get("type") == "function" and isinstance(tool.get("function"), dict)
+                else {"type": "function", "function": tool}
+                for tool in tools
+            ]
+        return super().render(messages, tools=tools, add_generation_prompt=add_generation_prompt, **kwargs)
+
+
 class Qwen(Dialect):
     name = "qwen"
     stop_texts = (IM_END, "<|endoftext|>")
@@ -27,7 +39,7 @@ class Qwen(Dialect):
         return orphaned_tool_tail(text)
 
     def template(self, source):
-        return frontend.ChatTemplate(source)
+        return _Renderer(source)
 
     def parser(self, thinking, tools, stream_tools=True):
         return frontend.OutputParser(thinking=thinking, tools=tools, stream_tools=stream_tools)

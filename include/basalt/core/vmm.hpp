@@ -56,8 +56,9 @@ struct HostMapping {
 /// An empty mapping leaves the caller free to use ordinary RAM registration.
 HostMapping alloc_host(uint64_t bytes, HostBacking backing = HostBacking::Whole, bool map_peers = true);
 void free_host(HostMapping mapping);
-/// Reserves `bytes` of address space (a multiple of the granularity); null on failure.
-uint8_t* reserve(uint64_t bytes);
+/// Reserves `bytes` of address space (a multiple of the granularity), starting on a multiple of `align` (0: the driver's
+/// default); null on failure.
+uint8_t* reserve(uint64_t bytes, uint64_t align = 0);
 bool release_range(uint8_t* va, uint64_t bytes);
 /// Backs `[va, va + bytes)` with a new physical allocation on the current device, readable and writable by it.
 /// Returns the handle (0 on failure). `out_of_memory`, when given, is set when the failure was the device lacking the

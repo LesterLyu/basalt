@@ -107,9 +107,10 @@ std::string Verifier::dm_note() const {
     s += ", host flag " + std::to_string(rd(h_flag_));
     if (d->pdev >= 0) {
         const uint32_t w = rd(d->h_w + 0), done = rd(d->h_w + 16);
-        const char* st = d->peer_live ? "launched (stream not queried)" : "not launched";
+        // The watchdog needs this report before it releases GPU waits. Entering
+        // the driver here can block behind the very submission that stalled.
         s += "; peer card: rung for ring " + std::to_string(w & 0xffffu) + ((w >> 28) & 1u ? " (with entries)" : "") +
-             ", finished ring " + std::to_string(done) + ", its kernel " + st;
+             ", finished ring " + std::to_string(done);
         const std::string ab = basalt::kernels::dec_moe_peer_diag(d->h_w + 32);
         if (!ab.empty()) s += "; the peer window " + ab;
     }

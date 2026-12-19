@@ -6,6 +6,7 @@ inside the fence and sent it as text, so the agent's loop stopped with the marku
 """
 from __future__ import annotations
 
+import itertools
 import threading
 import unittest
 from pathlib import Path
@@ -14,6 +15,7 @@ from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate, Event
 from serve.markup import ToolMarkupHold, dead_markup_tail, markup_names, tool_retry_note
 from serve.service import Service
+from serve.tool_output import ToolOutputError
 from serve.util.text import ByteTokenizer
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -64,7 +66,7 @@ class Hold(unittest.TestCase):
 
 
 class Retry(unittest.TestCase):
-    def run_reply(self, scripts, max_tokens=2000, tools=None):
+    def run_reply(self, scripts, max_tokens=2000, tools=None, stream_tools=True):
         class Rec(MockEngine):
             def __init__(self, tok, sc):
                 super().__init__(tok, sc, max_context=200000)
@@ -79,7 +81,7 @@ class Retry(unittest.TestCase):
         svc = Service(engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         evs, done = [], None
         for kind, x in svc.run(tok.encode("hi"), False, tools if tools is not None else TOOLS, max_tokens, {},
-                               threading.Event()):
+                               threading.Event(), stream_tools=stream_tools):
             if kind == "event":
                 evs.append(x)
             elif kind == "done":
@@ -96,6 +98,11 @@ class Retry(unittest.TestCase):
         self.assertIn(done["tool_markup_retry"]["reason"], ("fence", "unreadable"))
         self.assertIn("Your last reply ended with a tool call that was not run",
                       tok.decode(engine.prompts[1]))           # the note the retry read
+
+    def test_a_retry_with_only_closing_tags_cannot_start_another_retry(self):
+        orphan = "command\n</parameter>\n</function>\n</tool_call>"
+        with self.assertRaisesRegex(ToolOutputError, "orphaned"):
+            self.run_reply([STRAY, orphan, CALL])
 
     def test_the_prose_before_the_dead_markup_goes_out(self):
         # the hold keeps everything from the first opener, so the retry gives back the answer's own prose and drops
@@ -124,6 +131,21 @@ class Retry(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertIn("<tool_call>", text)
         self.assertNotIn("tool_markup_retry", done)
+
+    def test_a_call_cut_at_max_tokens_is_no_answer_text(self):
+        # the token cap ends the reply inside a call: no room to write it again, and its markup is no answer
+        head = "answer text.\n\n"
+        for tail, stream in itertools.product(("", "second call:\n" + CALL + "\n"), (False, True)):
+            with self.subTest(earlier_call=bool(tail), stream=stream):
+                reply = (CALL + "\n" + tail if tail else head) + CALL
+                engine, text, calls, done, _ = self.run_reply([reply], max_tokens=len(reply) - 40,
+                                                              stream_tools=stream)
+                self.assertEqual(done["finish"], "length")
+                self.assertEqual(len(engine.prompts), 1)
+                self.assertNotIn("<function=", text)
+                self.assertEqual(calls, ["bash", "bash"] if tail else [])
+                if not tail:
+                    self.assertEqual(text.strip(), "answer text.")
 
     def test_the_report_names_what_the_retry_could_not_fix(self):
         # no room for the note: the reply goes out as it is, and the done line says what it ends in

@@ -26,7 +26,8 @@ function boot(url) {
     window: { addEventListener: (t, f) => { listeners[t] = f; } },
     BTViews: { console: view("console"), requests: view("requests") },
     BTI18N: { t: k => k === "static.monitor.basaltRequests" ? "Basalt requests" : k, onChange(fn) { ctx.onLang = fn; } },
-    BTBar: { page: null, init(_el, p) { this.page = p; log.push("bar " + p); }, setPage(p) { this.page = p; }, follow(cb) { ctx.onState = cb; return () => log.push("reconnect"); } },
+    BTBar: { page: null, init(_el, p) { this.page = p; log.push("bar " + p); }, setPage(p) { this.page = p; },
+      refresh() { log.push("refresh"); }, follow(cb) { ctx.onState = cb; return () => log.push("reconnect"); } },
     BTLock: { init(cb) { ctx.onKey = cb; } },
   };
   vm.runInNewContext(web("shell.js") + "\nglobalThis.BTShell = BTShell;", ctx);
@@ -89,6 +90,18 @@ for (const [url, shown, hidden] of [["/", "console", "requests"], ["/api-monitor
   // at every moment at most one view is running
   for (const name of ["console", "requests"]) assert.ok(t.n[name].start - t.n[name].stop <= 1);
   assert.equal(t.n.console.start - t.n.console.stop + t.n.requests.start - t.n.requests.stop, 1);
+}
+
+// Devices is a console route. Switching it updates the header without reopening the streams.
+{
+  const t = boot("/");
+  const routes = [];
+  t.ctx.BTViews.console.route = () => routes.push(new URL(t.loc.href).hash);
+  t.ctx.BTShell.go("console", "http://h/#devices");
+  t.setUrl("/"); t.listeners.hashchange();
+  assert.deepEqual(routes, ["#devices", ""]);
+  assert.equal(t.log.filter(x => x === "refresh").length, 2);
+  assert.deepEqual([t.n.console.start, t.n.console.stop], [1, 0]);
 }
 
 // modified clicks and other buttons are left to the browser

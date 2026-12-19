@@ -17,7 +17,7 @@ from serve.config import checked_sampling
 from serve.frontend import anthropic_to_messages, forced_call, openai_to_messages
 from serve.api.openai import checked_n, checked_return_progress, checked_stream_options, openai_chunks, openai_collect
 from serve.api.responses import ResponsesError
-from serve.prompt import APPEND_HISTORY, primed
+from serve.prompt import APPEND_HISTORY, ContextOverflow, primed
 from serve.service import _debug_req
 from serve.api.structured import StructuredOutputError, anthropic_format, check_format, prepare_tool_format
 from serve.tool_output import ToolOutputError
@@ -70,15 +70,18 @@ class ChatRoutes:
                     self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
                 self.wfile.flush()
             self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
         except OSError:
             cancel.set()                                 # client left: stop the engine
             chunks.close()
         except EngineDied as e:                          # mid-stream
             err = {"error": {"type": "server_error", "message": self._died(e)}}
-            self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+            self.wfile.write(b"data: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n")
+            self.wfile.flush()
         except ValueError as e:                          # engine ERR after the stream started: no 400 now
             err = {"error": {"type": "server_error", "message": str(e)}}
-            self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+            self.wfile.write(b"data: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n")
+            self.wfile.flush()
 
     def _responses(self, req):
         """POST /v1/responses (serve/api/responses.py); after the stream starts, errors are response.failed."""
@@ -328,7 +331,10 @@ class ChatRoutes:
             events.close()
         except EngineDied as e:                          # mid-stream: an Anthropic error event
             err = {"type": "error", "error": {"type": "api_error", "message": self._died(e)}}
-            self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+            self.wfile.write(b"event: error\ndata: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\n")
+            self.wfile.flush()
         except ValueError as e:                          # engine ERR after the stream started
-            err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
-            self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+            message = e.anthropic_text() if isinstance(e, ContextOverflow) else str(e)
+            err = {"type": "error", "error": {"type": "api_error", "message": message}}
+            self.wfile.write(b"event: error\ndata: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\n")
+            self.wfile.flush()

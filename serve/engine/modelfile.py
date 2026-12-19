@@ -2,6 +2,7 @@
 its sections into memory, and the vision programs open the projector inside the file themselves."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 import struct
@@ -108,19 +109,29 @@ def model_config(spec: ModelSpec, engine_bin: str, vision_max_tokens: int | None
     words = with_conversation_dir(list(spec.engine_words), cdir)
     args = ["--model", path]   # settings come from the engine defaults and the server
     args += words
-    cdir.mkdir(parents=True, exist_ok=True)
+    try:
+        cdir.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        if not isinstance(e, PermissionError) and e.errno != errno.EROFS:
+            raise
+        raise type(e)(e.errno, f"{e.strerror}. Cannot create the model cache for engine.log. "
+                      "Give the server user write access to the cache parent. In a container, check that /data is writable",
+                      str(cdir)) from e
     cfg = {"engine_bin": os.path.abspath(engine_bin), "args": args, "model_name": spec.alias or meta.get("name") or "basalt",
            "sampling": sampling_defaults(meta),
            "arch": (meta.get("gguf_kv") or {}).get("general.architecture"),
            "chat_protocol": chat_protocol(meta.get("gguf_kv") or {}), "log": str(cdir / "engine.log"),
            "tokenizer": tokenizer_files(mf)}
-    if vision and dialect_for(cfg["arch"]).in_engine_vision:
-        card = int(vision) if str(vision).isascii() and str(vision).isdigit() else None
+    if vision and (dialect := dialect_for(cfg["arch"])).in_engine_vision:
+        card = int(vision) if cfg["arch"] == "deepseek41" and str(vision).isascii() and str(vision).isdigit() else None
         if vision != "dynamic" and card is None:
             raise ValueError(f"this model's images are encoded in the engine: use dynamic or a GPU number, not {vision}")
         if vision_max_tokens is not None:
             raise ValueError("this model's in-engine image encoder uses its own token limit")
-        if "vision/mmproj" not in mf.sections:
+        if dialect.vision_layers_key:
+            if not (meta.get("gguf_kv") or {}).get(dialect.vision_layers_key):
+                raise ValueError("this model file has no image encoder; drop --vision")
+        elif "vision/mmproj" not in mf.sections:
             raise ValueError("this model file has no vision projector (vision/mmproj); drop --vision")
         args.append("--vision")
         cfg["vision"] = {"mode": "dynamic", "gpu": True, "engine_bin": cfg["engine_bin"]}

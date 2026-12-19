@@ -6,6 +6,7 @@
 #include "basalt/platform/file.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -25,7 +26,6 @@ constexpr int kReaders = 8;                // reads in flight
 constexpr uint64_t kSpaceFloor = 4ull << 30;   // a write leaves this much of the volume free
 constexpr int64_t kBlockCells = 4096;      // K/V cells per block file
 constexpr int64_t kOrphanAge = 60;         // seconds: a younger unreferenced file may be another process's write
-constexpr int kTurnStates = 3;             // turn-end states a stored conversation keeps beside its root
 constexpr int64_t kLiveSlack = 4096;       // a live end at most this far past the last checkpoint is stored as of it
 constexpr uint32_t kLive = 0xFFFFFFFFu;
 const char* const kExt = ".bcs";
@@ -118,6 +118,29 @@ struct Src {
 };
 
 using Srcs = std::vector<Src>;
+
+// Streaming XXH64 hasher matching conversation_store_hash() at every byte boundary.
+// digest() is non-destructive, so repeated update() + digest() hashes growing prefixes in linear time.
+class Xxh64Stream {
+public:
+    explicit Xxh64Stream(uint64_t seed) noexcept { reset(seed); }
+
+    void reset(uint64_t seed) noexcept;
+    void update(const void* data, size_t n) noexcept;
+    uint64_t digest() const noexcept;
+
+private:
+    uint64_t total_len_ = 0;
+    uint64_t seed_ = 0;
+    uint64_t v1_ = 0;
+    uint64_t v2_ = 0;
+    uint64_t v3_ = 0;
+    uint64_t v4_ = 0;
+    uint8_t buf_[32]{};
+    uint32_t buf_len_ = 0;
+};
+
+uint64_t key_from_ids_hash(uint64_t ids_hash, size_t n, const std::vector<ConversationImageKey>& imgs);
 
 uint64_t key_of(const int32_t* ids, size_t n, const std::vector<ConversationImageKey>& imgs, bool cvec);
 

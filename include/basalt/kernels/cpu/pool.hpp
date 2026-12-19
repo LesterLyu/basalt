@@ -85,8 +85,8 @@ PoolCount start_pool_workers(int given, bool affinity_given, PoolAffinity affini
 
 class ExpertPool {
 public:
-    /// `n_workers` is the worker count (at least 1); the caller sizes it (see auto_pool_workers). An empty CPU list leaves placement to the OS.
-    /// Otherwise the first CPU is the host's and workers cycle through the remainder (or share a singleton list).
+    /// With an explicit CPU list the host uses the first CPU and workers cycle through the rest.
+    /// Otherwise the default placement balances workers across L3 groups where supported.
     ///
     /// The host thread joins the drain: `run()` claims jobs itself instead of spinning on `done_`, so the pool uses
     /// every core.
