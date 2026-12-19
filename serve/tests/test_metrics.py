@@ -512,7 +512,6 @@ class MemoryFrames(unittest.TestCase):
         engine.prompt_q = queue.Queue()
         engine.trace_q = queue.Queue()
         engine.cache_q = queue.Queue()
-        engine.hotspot_q = queue.Queue()
         engine.proc = mock.Mock()
         engine.proc.stdout = iter(['MEMORY {"gpus":{"0":{"experts":100}},"host":{}}\n',
                                    'BT 0 42\n', 'MEMORY {"gpus":{"0":{"experts":90}},"host":{}}\n',

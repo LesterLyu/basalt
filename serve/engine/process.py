@@ -144,7 +144,6 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
     prompt_q = _run_field("prompt_q")
     trace_q = _run_field("trace_q")
     cache_q = _run_field("cache_q")
-    hotspot_q = _run_field("hotspot_q")
     slot_q = _run_field("slot_q")
     slot_ends = _run_field("slot_ends")
     batch_progress = _run_field("batch_progress")
@@ -305,8 +304,6 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         with self._slot_drafts_lock:
             self.slot_drafts = {}
         self.video = None                # the in-engine encoder's VIDEO line: "on ..." or "off <reason>"
-        self.hotspot_lock = threading.Lock()
-        self.hotspot_seq = 0
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total) prompt tokens, from PP lines
         try:                            # a release's BUILD.json gives its version
@@ -544,39 +541,6 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
 
     def ram_usage(self) -> dict:
         return dict(getattr(self, "_memory_snapshot", ({}, {}))[1])
-
-    def expert_hotspots(self, action="status", timeout=10.0) -> dict:
-        """Host-only counters use their own reply channel, including during a live single-slot request."""
-        if action not in ("status", "start", "pause", "reset"):
-            raise ValueError("unknown hotspot action")
-        if not self.alive():
-            return {"supported": False, "reason": "Load the model to record expert hotspots."}
-        if not self.info.get("expert_hotspots_protocol"):
-            return {"supported": False, "reason": "This engine build does not support live expert recording."}
-        with self.hotspot_lock:
-            proc, replies = self.proc, self.hotspot_q
-            self.hotspot_seq += 1
-            seq = self.hotspot_seq
-            self._send(f"HOTSPOTS {seq} {action}")
-            deadline = time.monotonic() + timeout
-            while True:
-                try:
-                    line = replies.get(timeout=max(0.001, deadline - time.monotonic()))
-                except queue.Empty:
-                    raise ValueError("the engine did not answer the hotspot command") from None
-                if line is None or self.proc is not proc:
-                    raise EngineDied("the engine ended during the hotspot command")
-                _, reply_seq, payload = line.split(" ", 2)
-                if int(reply_seq) == seq:
-                    out = json.loads(payload)
-                    if "error" in out:
-                        raise ValueError(out["error"])
-                    if not out.get("supported"):
-                        out["reason"] = "Live expert recording is not available for this model."
-                    out["engine_session"] = f"{proc.pid}:{self.gen}"
-                    return out
-                if time.monotonic() >= deadline:
-                    raise ValueError("the engine did not answer the hotspot command")
 
     def death_note(self) -> str:
         """What is known of why the engine ended: its exit code or signal and its last error line, never a guess."""

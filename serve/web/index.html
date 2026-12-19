@@ -30,7 +30,6 @@
 <script defer src="web/chat.js"></script>
 <script defer src="web/console-kit.js"></script>
 <script defer src="web/console-panes.js"></script>
-<script defer src="web/hotspots.js"></script>
 <script defer src="web/app.js"></script>
 <script defer src="web/monitor.js"></script>
 <script defer src="web/shell.js"></script>
@@ -86,25 +85,6 @@
   <section class="devices" id="p-hw" aria-labelledby="devices-link" hidden>
     <section id="devices-summary" class="devices-summary" aria-label="Engine activity"></section>
     <div id="hardware"></div>
-    <details class="expert-hotspots" id="expert-hotspots">
-      <summary><b data-i18n="hotspot.title">Expert hotspots</b><span id="hotspot-state" data-i18n="hotspot.default">Off by default</span></summary>
-      <div class="hotspot-content">
-        <div class="hotspot-controls">
-          <button type="button" id="hotspot-toggle" disabled data-i18n="hotspot.start">Start recording</button>
-          <button type="button" id="hotspot-reset" disabled data-i18n="hotspot.reset">Clear</button>
-          <label><span data-i18n="hotspot.phase">View</span> <select id="hotspot-phase"><option value="decode">Decode / verify</option><option value="prefill">Prefill</option><option value="combined">Combined</option></select></label>
-          <label><span data-i18n="hotspot.limit">Show</span> <select id="hotspot-limit"><option value="25">Top 25</option><option value="100" selected>Top 100</option><option value="500">Top 500</option><option value="1000">Top 1000</option><option value="all">All active</option><option value="custom">Custom</option></select></label>
-          <input type="number" id="hotspot-custom-limit" aria-label="Custom expert limit" value="250" min="1" step="1" hidden>
-          <label><span data-i18n="hotspot.label">Label</span> <input id="hotspot-label" maxlength="80" placeholder="e.g. geth-go-thinking"></label>
-          <button type="button" id="hotspot-copy" aria-live="polite" disabled data-i18n="hotspot.copy">Copy Markdown</button>
-          <button type="button" id="hotspot-csv" disabled data-i18n="hotspot.csv">Export CSV</button>
-          <button type="button" id="hotspot-md" disabled data-i18n="hotspot.md">Export Markdown</button>
-        </div>
-        <p class="hint" id="hotspot-note" role="status" data-i18n="hotspot.open">Open this panel to connect. Start recording to collect data.</p>
-        <div class="hotspot-table" id="hotspot-table"></div>
-        <p class="hint" data-i18n="hotspot.note">Counts combine all slots and include rejected draft tokens verified by the target model. Cached prompt tokens and drafter experts are excluded. Relative heat compares each expert with its layer average. Clear before changing workloads. Restarting clears the counts.</p>
-      </div>
-    </details>
   </section>
 
 </main>

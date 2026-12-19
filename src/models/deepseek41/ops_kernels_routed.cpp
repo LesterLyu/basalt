@@ -39,7 +39,6 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         armed.peer = peer;
     }
     await_ids(st, T * K);
-    m_.hotspots().record(il, h_ids_, T * K, route_prefill_);
     // the window's distinct experts, each with its entries in row order (start: the entries' ranges, CSR)
     int32_t uniq[core::ExpertTier::kMaxK];
     int nu = 0;
@@ -373,7 +372,6 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     }
     if (shared_out) await_ids(st, K);
     else core::window_sync::host_sync(st);
-    m_.hotspots().record(il, h_ids_, K, route_prefill_);
     core::ExpertTier::Lookup lk;
     if (!tier_->lookup(tl, h_ids_, K, lk, err)) return false;
     const int n_fetched = tier_->fetch(tl, lk);

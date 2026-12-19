@@ -17,7 +17,6 @@
 
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
-#include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -40,7 +39,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
-#include <sstream>
 
 namespace basalt::models::deepseek41 {
 
@@ -125,22 +123,6 @@ DsModel::~DsModel() {
     for (auto& arena : dense_) arena.reset();
     if (embd_fd_ >= 0) platform::close_fd(embd_fd_);
     if (experts_fd_ >= 0) platform::close_fd(experts_fd_);
-}
-
-std::string DsModel::expert_hotspots(const std::string& action) {
-    std::string result = hotspots_.command(action, geo().n_layers, geo().n_expert);
-    if (result.find("\"error\"") != std::string::npos) return result;
-    result.pop_back();
-    std::ostringstream out;
-    out << result << ",\"top_k\":" << geo().n_used << ",\"formats\":[";
-    for (size_t l = 0; l < pack_.experts.size(); ++l) {
-        const auto& e = pack_.experts[l];
-        if (l) out << ',';
-        out << "[\"" << ggml_type_name((ggml_type) e.gu_type) << "\",\""
-            << ggml_type_name((ggml_type) e.d_type) << "\"," << e.blob_bytes << ']';
-    }
-    out << "]}";
-    return out.str();
 }
 
 bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {

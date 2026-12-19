@@ -37,7 +37,6 @@ class EngineRun:
         self.lines: queue.Queue = queue.Queue()
         self.prompt_q: queue.Queue = queue.Queue()      # the engine's answers to held prompts
         self.trace_q: queue.Queue = queue.Queue()       # the flight recorder's TRACE answers, never a reply line
-        self.hotspot_q: queue.Queue = queue.Queue()
         self.cache_q: queue.Queue = queue.Queue()       # the CACHE CLEAR answers, never a reply line
         self.slot_ends = 0                              # BDONE lines so far: a request that got BWAIT waits for the next
         self.batch_progress = 0.0                       # batch replies can advance while a slot or admission waits
@@ -122,9 +121,6 @@ class EngineRun:
                     if "preempted" in facts:            # the batch scheduler's line: slots preempted from now on
                         self.preempts.note(facts["preempted"])
                     continue
-                if line.startswith("HOTSPOTS "):
-                    self.hotspot_q.put(line)
-                    continue
                 if line.startswith("MEMORY "):
                     self._note_memory(line)
                     continue
@@ -183,6 +179,5 @@ class EngineRun:
             prompt_q.put(None)
             trace_q.put(None)
             cache_q.put(None)
-            self.hotspot_q.put(None)
             for q in slot_q:
                 q.put(None)

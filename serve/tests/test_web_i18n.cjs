@@ -136,7 +136,7 @@ for (const f of ["index.html"]) {
   const at = c => src.indexOf(`<script src="web/${c}.js"></script>`);
   assert.ok(at("i18n-en") >= 0 && at("i18n-ar") > at("i18n-en") && at("i18n-es") > at("i18n-ar") && at("i18n-fr") > at("i18n-es") && at("i18n-it") > at("i18n-fr") && at("i18n-ko") > at("i18n-it") && at("i18n-ru") > at("i18n-ko") && at("i18n-tr") > at("i18n-ru") && at("i18n-zh") > at("i18n-tr") && at("i18n") > at("i18n-zh"), `${f}: dictionary scripts must precede i18n.js`);
   assert.ok(src.includes('<header class="top" id="top">'), `${f}: the top bar (topbar.js fills it, language menu included) is missing`);
-  assert.ok(!/<select\b(?! id="hotspot-(?:phase|limit)")/i.test(src), `${f}: the language list is the "..." menu, not a native select`);
+  assert.ok(!/<select\b/i.test(src), `${f}: the language list is the "..." menu, not a native select`);
   assert.ok(src.indexOf('<script defer src="web/topbar.js"></script>') > at("i18n"), `${f}: topbar.js must follow the loader`);
 }
 

@@ -409,10 +409,6 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   basalt_cpu_test(NAME pinned_shared_test COMMAND pinned_shared_test)
 endif()
 
-add_executable(expert_hotspots_test tests/core/expert_hotspots_test.cpp)
-target_include_directories(expert_hotspots_test PRIVATE include)
-target_link_libraries(expert_hotspots_test PRIVATE Threads::Threads)
-basalt_cpu_test(NAME expert_hotspots_test COMMAND expert_hotspots_test)
 add_executable(loader_test
   tests/core/loader_test.cpp
   tests/core/loader_test_device.cpp)

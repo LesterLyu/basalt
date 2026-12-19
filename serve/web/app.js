@@ -387,7 +387,6 @@ function setTab(t, updateHash = true) {
   storeSet("basalt.tab3", tab);
   storeSet("basalt.overviewTab", overviewTab);
   draw(); drawPanes();
-  scheduleHotspots();
 }
 function route() { setTab(linkedTab() || overviewTab, false); }
 $("#tabs").addEventListener("click", e => { const b = e.target.closest("button[data-t]"); if (b) setTab(b.dataset.t); });
@@ -520,7 +519,7 @@ const VRAM_ALLOCATIONS = {weights: "Model weights", experts: "Expert cache", exp
   long_prefill: "Prefill workspace", dspark: "DSpark", mtp: "MTP", dfly: "DFly", vision: "Vision workspace",
   sampler: "Sampler cache", system_reserved: "System reserved", other_apps: "Other apps"};
 const RAM_ALLOCATIONS = {resident_experts: "Resident experts", expert_homes: "Evicted / borrowed experts",
-  checkpoints: "Conversation checkpoints", expert_swap_workspace: "Expert swap workspace", expert_hotspots: "Expert hotspot counters",
+  checkpoints: "Conversation checkpoints", expert_swap_workspace: "Expert swap workspace",
   expert_prefetch: "Expert prefetch ring", expert_staging: "Expert upload staging", prefill_activations: "Prefill activations",
   embedding_weights: "Token embedding weights", embedding_workspace: "Token embedding staging", engram_workspace: "Engram buffers",
   engram_reader: "Engram row cache & I/O", vision_weights: "Vision weights", vision_workspace: "Image buffers",
@@ -706,120 +705,6 @@ function draw() {
     html($("#devices-summary"), devicesSummary(live, reqs, slots, eng, label, phase));
     drawHw(M.hardware || {}, M.hardware_static || {}, hist, eng);
   }
-}
-
-/* ---- opt-in route counters, independent of inference and the log feed ---- */
-let hotspot = null, hotspotBusy = false;
-const hotspotButtons = ["toggle", "reset", "copy", "csv", "md"];
-function hotspotLimit() {
-  const value = $("#hotspot-limit").value;
-  if (value === "all") return null;
-  const n = Number(value === "custom" ? $("#hotspot-custom-limit").value : value);
-  return clamp(Number.isFinite(n) ? Math.floor(n) : 100, 1, hotspot?.layers * hotspot?.experts || 100000);
-}
-try {
-  const saved = JSON.parse(localStorage.getItem("basalt.hotspot-view") || "null");
-  if (saved && ["25", "100", "500", "1000", "all", "custom"].includes(saved.limit)) {
-    $("#hotspot-limit").value = saved.limit;
-    if (Number.isInteger(saved.custom) && saved.custom > 0) $("#hotspot-custom-limit").value = saved.custom;
-  }
-} catch (_) { /* browser storage may be unavailable */ }
-$("#hotspot-custom-limit").hidden = $("#hotspot-limit").value !== "custom";
-function drawHotspots() {
-  const supported = !!hotspot?.supported;
-  text($("#hotspot-state"), BTI18N.t(supported ? hotspot.recording ? 'hotspot.recording' : hotspot.decode.length ? 'hotspot.paused' : 'hotspot.off' : 'hotspot.unavailable'));
-  text($("#hotspot-toggle"), BTI18N.t(hotspot?.recording ? 'hotspot.pause' : hotspot?.decode?.length ? 'hotspot.resume' : 'hotspot.start'));
-  for (const id of hotspotButtons) $("#hotspot-" + id).disabled = !supported || hotspotBusy;
-  if (!supported) {
-    text($("#hotspot-note"), hotspot?.reason || "Load a supported engine to record hotspots.");
-    html($("#hotspot-table"), "");
-    return;
-  }
-  const rows = ExpertHotspotReport.rows(hotspot, $("#hotspot-phase").value);
-  const total = rows.reduce((a, r) => a + r.count, 0), active = rows.filter(r => r.count), shown = ExpertHotspotReport.selected(rows, hotspotLimit());
-  text($("#hotspot-note"), `${hotspot.model} · ${fmt(total)} evaluated routes · ${fmt(active.length)} active experts · showing ${fmt(shown.length)} of ${fmt(active.length)} · zero-based IDs`);
-  html($("#hotspot-table"), shown.length ? '<table><thead><tr><th>Rank</th><th>Layer</th><th>Expert</th><th>Count</th><th>Layer-relative</th><th>Gate/up · Down</th></tr></thead><tbody>' +
-    shown.map(r => `<tr><td>${r.rank}</td><td>${r.layer}</td><td>${r.expert}</td><td>${fmt(r.count)}</td><td>${r.relative.toFixed(2)}×</td><td>${esc(r.gate_up)} · ${esc(r.down)}</td></tr>`).join("") + '</tbody></table>' : "");
-}
-async function hotspotRequest(action = "status") {
-  if (hotspotBusy) return null;
-  hotspotBusy = true;
-  for (const id of hotspotButtons) $("#hotspot-" + id).disabled = true;
-  try {
-    const model = M?.engine?.model;
-    const url = "api/expert-hotspots" + (action === "status" && model ? `?model=${encodeURIComponent(model)}` : "");
-    const r = await fetch(url, action === "status" ? {headers: authHeaders()}
-      : {method: "POST", headers: authHeaders(), body: JSON.stringify({action, model})});
-    const result = await r.json();
-    if (!r.ok) throw new Error(result.error?.message || `HTTP ${r.status}`);
-    hotspot = result;
-    return result;
-  } catch (e) {
-    hotspot = {supported: false, reason: e.message};
-    return null;
-  } finally { hotspotBusy = false; drawHotspots(); }
-}
-$("#expert-hotspots").addEventListener("toggle", scheduleHotspots);
-$("#hotspot-toggle").onclick = () => hotspotRequest(hotspot?.recording ? "pause" : "start");
-$("#hotspot-reset").onclick = () => hotspotRequest("reset");
-$("#hotspot-phase").onchange = drawHotspots;
-function saveHotspotLimit() {
-  try { localStorage.setItem("basalt.hotspot-view", JSON.stringify({limit: $("#hotspot-limit").value,
-    custom: Number($("#hotspot-custom-limit").value)})); } catch (_) { /* keep the in-page choice */ }
-}
-function changeHotspotLimit() {
-  const custom = $("#hotspot-limit").value === "custom";
-  $("#hotspot-custom-limit").hidden = !custom;
-  if (custom) $("#hotspot-custom-limit").value = hotspotLimit();
-  saveHotspotLimit();
-  drawHotspots();
-}
-$("#hotspot-limit").onchange = changeHotspotLimit;
-$("#hotspot-custom-limit").onchange = changeHotspotLimit;
-$("#hotspot-custom-limit").oninput = () => {
-  if ($("#hotspot-custom-limit").value && $("#hotspot-custom-limit").validity.valid) {
-    saveHotspotLimit(); drawHotspots();
-  }
-};
-async function copyHotspots() {
-  if (!hotspot?.supported) return;
-  // Copy the visible snapshot without an intervening fetch, keeping the click's clipboard permission.
-  const s = hotspot, phase = $("#hotspot-phase").value, limit = hotspotLimit();
-  const body = ExpertHotspotReport.markdown(s, phase, $("#hotspot-label").value.trim(), limit);
-  const button = $("#hotspot-copy");
-  let copied = false;
-  try { await navigator.clipboard.writeText(body); copied = true; } catch (_) { /* plain HTTP or clipboard blocked */ }
-  if (!copied) {
-    const focus = document.activeElement, area = document.createElement("textarea");
-    area.value = body; area.readOnly = true; area.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0";
-    document.body.append(area); area.select();
-    try { copied = document.execCommand("copy"); } catch (_) { /* export remains available */ }
-    area.remove(); focus?.focus({preventScroll: true});
-  }
-  text(button, copied ? "Copied" : "Copy failed");
-  button.title = copied ? "Copied the selected view and row count as Markdown." : "Clipboard unavailable. Use Export Markdown.";
-  setTimeout(() => text(button, "Copy Markdown"), 2000);
-}
-$("#hotspot-copy").onclick = copyHotspots;
-async function exportHotspots(markdown) {
-  const s = await hotspotRequest();
-  if (!s?.supported) return;
-  const phase = $("#hotspot-phase").value, label = $("#hotspot-label").value.trim();
-  const body = markdown ? ExpertHotspotReport.markdown(s, phase, label, hotspotLimit()) : ExpertHotspotReport.csv(s, phase, label);
-  const url = URL.createObjectURL(new Blob([body], {type: markdown ? "text/markdown;charset=utf-8" : "text/csv;charset=utf-8"}));
-  const a = document.createElement("a"); a.href = url;
-  a.download = `expert-hotspots-${phase}-${new Date(s.captured_at * 1000).toISOString().replace(/[:.]/g, "-")}.${markdown ? "md" : "csv"}`;
-  document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-$("#hotspot-csv").onclick = () => exportHotspots(false);
-$("#hotspot-md").onclick = () => exportHotspots(true);
-let hotspotTimer = null;
-function scheduleHotspots() {
-  if (hotspotTimer !== null) clearTimeout(hotspotTimer);
-  hotspotTimer = null;
-  if (!active || tab !== "hw" || !$("#expert-hotspots").open) return;
-  void hotspotRequest();
-  hotspotTimer = setTimeout(scheduleHotspots, 2000);
 }
 
 /* ---- logs: a level class per line, a warning count, the footer ticker, a filter ---- */
@@ -1008,7 +893,6 @@ async function resetTotals() {
 /* ---- a language switch: every string on this view is read from state at draw time, so redraw from it. The static markup was
    re-applied by BTI18N already; what is left is what this file builds: the page, the log, and the two dialogs when they exist ---- */
 BTI18N.onChange(() => {
-  if (hotspot) drawHotspots();
   drawLogStatus();
   // the log lines are rebuilt from their entries (source tags and shortened cache lines are translated); the scroll position stays
   const top = logEl.scrollTop;
@@ -1055,7 +939,6 @@ function stop() {
   document.removeEventListener("visibilitychange", onVisibility);
   snapMap();
   connectLogs.stop();
-  clearTimeout(hotspotTimer);
   if (XA.raf) { cancelAnimationFrame(XA.raf); XA.raf = 0; }
   saver(false);
 }

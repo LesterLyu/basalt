@@ -311,7 +311,6 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     const int buf = il & 1;
     cudaEventSynchronize(h_done_[buf]);
     int32_t* const map_h = h_map_[buf];
-    m_.hotspots().record(il, h_ids_, T * K, true);
     std::vector<std::vector<int32_t>> by((size_t) g_.n_expert);   // pair = t * K + slot
     for (int e = 0; e < T * K; ++e) {
         if (h_ids_[e] < 0 || h_ids_[e] >= g_.n_expert) {

@@ -13,7 +13,6 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/model/split_hooks.hpp"
-#include "basalt/core/expert_hotspots.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/ngram/ple_reader.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
@@ -98,12 +97,9 @@ public:
     CacheFormat cache_format() const { return cache_format_; }
     void set_cache_format(CacheFormat f) { cache_format_ = f; }
     TierProfile& tier_profile() const { return tier_profile_; }
-    std::string expert_hotspots(const std::string& action) override;
-    core::ExpertHotspots& hotspots() const { return hotspots_; }
 
     void memory_usage(core::MemoryUsage& usage) const override {
         if (!usage.claim(this)) return;
-        usage.host["expert_hotspots"] += hotspots_.bytes();
         if (engram_) usage.host["engram_reader"] += engram_->allocated_bytes();
         for (int c = 0; c < cards(); ++c)
             if (dense_[c]) usage.device(card_device(c), "weights", dense_[c]->capacity());
@@ -232,7 +228,6 @@ private:
     bool load(core::LoadPlan& reads, bool ple_ram, std::string& err);
 
     core::LoadPlan* planning_ = nullptr;
-    mutable core::ExpertHotspots hotspots_;
     CacheFormat cache_format_ = CacheFormat::Fp8;
     mutable TierProfile tier_profile_;
     Pack pack_;
